@@ -1,4 +1,4 @@
-name: Compilar LanDrop APK
+name: Compilar LanDrop (Android + Windows)
 
 on:
   push:
@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  build-android:
     runs-on: ubuntu-latest
 
     steps:
@@ -37,3 +37,27 @@ jobs:
         with:
           name: LanDrop-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalar dependencias
+        run: pip install -r windows/requirements.txt
+
+      - name: Compilar LanDrop.exe
+        run: pyinstaller --onefile --windowed --name LanDrop windows/landrop_windows.py
+
+      - name: Subir LanDrop.exe generado
+        uses: actions/upload-artifact@v4
+        with:
+          name: LanDrop-windows-exe
+          path: dist/LanDrop.exe
