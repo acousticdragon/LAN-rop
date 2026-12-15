@@ -21,6 +21,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -35,6 +37,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.landrop.app.network.LanPeer
 import com.landrop.app.network.LocalHttpServer
+import com.landrop.app.network.TransferProgressState
 import com.landrop.app.network.WifiDirectState
 import com.landrop.app.ui.theme.AccentBlue
 import com.landrop.app.ui.theme.BgDark
@@ -58,13 +61,18 @@ fun LanDropScreen(
     onTabChange: (DropTab) -> Unit,
     connectionLabel: String,
     localIp: String?,
+    manualIp: String,
+    onManualIpChange: (String) -> Unit,
     sharedFiles: List<SharedFileItem>,
     receivedFiles: List<ReceivedFileItem>,
     lanPeers: List<LanPeer>,
     wifiDirectState: WifiDirectState,
     transferStatus: String?,
     transferProgress: Float?,
+    receiveProgress: TransferProgressState?,
     onPickFiles: () -> Unit,
+    onScanQr: () -> Unit,
+    onSendToManualIp: () -> Unit,
     onSendToLanPeer: (LanPeer) -> Unit,
     onDiscoverWifiDirect: () -> Unit,
     onConnectWifiDirect: (android.net.wifi.p2p.WifiP2pDevice) -> Unit,
@@ -81,7 +89,6 @@ fun LanDropScreen(
             modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Cabecera + Estado de red
             Text(
                 text = "LANDROP",
                 color = TextPrimary,
@@ -98,7 +105,6 @@ fun LanDropScreen(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Selector Enviar | Recibir
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(50))
@@ -126,21 +132,32 @@ fun LanDropScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(14.dp))
+
+            if (receiveProgress != null) {
+                ProgressBanner(
+                    title = receiveProgress.label,
+                    progress = receiveProgress.progress
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
 
             if (activeTab == DropTab.SEND) {
                 SendTabContent(
+                    manualIp = manualIp,
+                    onManualIpChange = onManualIpChange,
                     sharedFiles = sharedFiles,
                     lanPeers = lanPeers,
                     wifiDirectState = wifiDirectState,
                     transferStatus = transferStatus,
                     transferProgress = transferProgress,
                     onPickFiles = onPickFiles,
+                    onScanQr = onScanQr,
+                    onSendToManualIp = onSendToManualIp,
                     onSendToLanPeer = onSendToLanPeer,
                     onDiscoverWifiDirect = onDiscoverWifiDirect,
                     onConnectWifiDirect = onConnectWifiDirect,
-                    onSendToWifiDirectOwner = onSendToWifiDirectOwner,
-                    onOpenQrTab = { onTabChange(DropTab.RECEIVE) }
+                    onSendToWifiDirectOwner = onSendToWifiDirectOwner
                 )
             } else {
                 ReceiveTabContent(
@@ -154,18 +171,76 @@ fun LanDropScreen(
 }
 
 @Composable
+private fun ProgressBanner(
+    title: String,
+    progress: Float?
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(SurfaceDark)
+            .border(1.dp, AccentBlue.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+            .padding(14.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                color = SuccessGreen,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (progress != null) {
+                Text(
+                    text = "${(progress * 100).toInt()}%",
+                    color = AccentBlue,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(start = 8.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        if (progress != null) {
+            LinearProgressIndicator(
+                progress = { progress },
+                color = AccentBlue,
+                trackColor = BgDark,
+                modifier = Modifier.fillMaxWidth()
+            )
+        } else {
+            LinearProgressIndicator(
+                color = AccentBlue,
+                trackColor = BgDark,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
 private fun SendTabContent(
+    manualIp: String,
+    onManualIpChange: (String) -> Unit,
     sharedFiles: List<SharedFileItem>,
     lanPeers: List<LanPeer>,
     wifiDirectState: WifiDirectState,
     transferStatus: String?,
     transferProgress: Float?,
     onPickFiles: () -> Unit,
+    onScanQr: () -> Unit,
+    onSendToManualIp: () -> Unit,
     onSendToLanPeer: (LanPeer) -> Unit,
     onDiscoverWifiDirect: () -> Unit,
     onConnectWifiDirect: (android.net.wifi.p2p.WifiP2pDevice) -> Unit,
-    onSendToWifiDirectOwner: (String) -> Unit,
-    onOpenQrTab: () -> Unit
+    onSendToWifiDirectOwner: (String) -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -173,7 +248,6 @@ private fun SendTabContent(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Selector de archivos
         SectionCard(title = "1. Archivos a enviar") {
             Button(
                 onClick = onPickFiles,
@@ -215,27 +289,60 @@ private fun SendTabContent(
         }
 
         if (transferStatus != null) {
-            SectionCard(title = "Estado de envío") {
-                Text(text = transferStatus, color = SuccessGreen, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                if (transferProgress != null) {
-                    Spacer(modifier = Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { transferProgress },
-                        color = AccentBlue,
-                        trackColor = BgDark,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+            ProgressBanner(
+                title = transferStatus,
+                progress = transferProgress
+            )
+        }
+
+        SectionCard(title = "2. Escanear QR o escribir IP") {
+            OutlinedTextField(
+                value = manualIp,
+                onValueChange = onManualIpChange,
+                singleLine = true,
+                placeholder = { Text("Ej: 192.168.1.50", color = TextMuted, fontSize = 13.sp) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    focusedBorderColor = AccentBlue,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.15f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = onScanQr,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color.White.copy(alpha = 0.12f),
+                        contentColor = TextPrimary
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Escanear QR", fontWeight = FontWeight.SemiBold)
+                }
+                Button(
+                    onClick = onSendToManualIp,
+                    enabled = sharedFiles.isNotEmpty() && manualIp.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = BgDark),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Enviar a IP", fontWeight = FontWeight.Bold)
                 }
             }
         }
 
-        // 2. Dispositivos en la misma red LAN (Wi-Fi o Ethernet)
-        SectionCard(title = "2. En tu Wi-Fi o cable Ethernet (NSD)") {
+        SectionCard(title = "3. Detectados en Wi-Fi / Ethernet") {
             if (lanPeers.isEmpty()) {
                 Text(
-                    text = "Buscando otros Android con LanDrop en la red local...",
+                    text = "Buscando otros equipos LanDrop... Si no aparecen, usa el QR o escribe la IP arriba.",
                     color = TextMuted,
-                    fontSize = 13.sp
+                    fontSize = 12.sp
                 )
             } else {
                 lanPeers.forEach { peer ->
@@ -248,27 +355,9 @@ private fun SendTabContent(
                     )
                 }
             }
-            Spacer(modifier = Modifier.height(10.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(Color.White.copy(alpha = 0.05f))
-                    .clickable { onOpenQrTab() }
-                    .padding(12.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "¿Pasar a PC, Mac o iPhone? Mostrar Código QR →",
-                    color = AccentBlue,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
         }
 
-        // 3. Modo sin Wi-Fi (Wi-Fi Direct)
-        SectionCard(title = "3. Sin router Wi-Fi (Wi-Fi Direct)") {
+        SectionCard(title = "4. Sin router Wi-Fi (Wi-Fi Direct)") {
             Text(
                 text = wifiDirectState.statusMessage,
                 color = TextMuted,
@@ -328,7 +417,7 @@ private fun ReceiveTabContent(
         verticalArrangement = Arrangement.spacedBy(14.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        SectionCard(title = "Portal Web Local (PC / Mac / iPhone)") {
+        SectionCard(title = "Portal Web Local y QR") {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally
@@ -356,9 +445,9 @@ private fun ReceiveTabContent(
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = if (sharedCount > 0)
-                            "Escanea el QR o abre esa dirección en el navegador para descargar ($sharedCount archivo/s) o enviar archivos al teléfono."
+                            "Escanea el QR o abre esa dirección para descargar ($sharedCount archivo/s) o enviar archivos aquí."
                         else
-                            "Abre esa dirección en cualquier navegador para enviar archivos a tu teléfono (o selecciona archivos en 'Enviar' para compartirlos).",
+                            "Abre esa dirección en cualquier navegador (o escanéala desde otro LanDrop) para transferir archivos.",
                         color = TextMuted,
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center

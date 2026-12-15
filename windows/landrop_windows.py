@@ -1,4 +1,5 @@
 import html
+import http.client
 import http.server
 import os
 import queue
@@ -52,8 +53,8 @@ def format_bytes(size: int) -> str:
 class SharedRegistry:
     def __init__(self):
         self.lock = threading.Lock()
-        self.files = []  # list of dicts: {id, path, name, size}
-        self.received = []  # list of dicts: {name, size, path}
+        self.files = []
+        self.received = []
 
     def set_files(self, paths):
         items = []
@@ -89,6 +90,7 @@ class SharedRegistry:
 class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
     registry: SharedRegistry = None
     on_received_callback = None
+    on_progress_callback = None
 
     def log_message(self, format, *args):
         pass
@@ -161,20 +163,34 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
   </div>
 </div>
 <script>
+function uploadSingle(file, onProgress) {{
+  return new Promise((resolve, reject) => {{
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/upload', true);
+    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+    xhr.upload.onprogress = (e) => {{
+      if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+    }};
+    xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject();
+    xhr.onerror = () => reject();
+    xhr.send(file);
+  }});
+}}
 async function uploadFiles() {{
   const input = document.getElementById('picker');
   const status = document.getElementById('status');
   if (!input.files.length) {{ status.textContent = 'Selecciona al menos un archivo.'; return; }}
   for (const file of input.files) {{
-    status.textContent = 'Enviando ' + file.name + '...';
-    const res = await fetch('/upload', {{
-      method: 'POST',
-      headers: {{ 'X-File-Name': encodeURIComponent(file.name) }},
-      body: file
-    }});
-    if (!res.ok) {{ status.textContent = 'Error enviando ' + file.name; return; }}
+    try {{
+      await uploadSingle(file, (pct) => {{
+        status.textContent = 'Enviando ' + file.name + ' (' + pct + '%)';
+      }});
+    }} catch {{
+      status.textContent = 'Error enviando ' + file.name;
+      return;
+    }}
   }}
-  status.textContent = '¡Enviado a Descargas/LanDrop!';
+  status.textContent = '¡Enviado (100%) a Descargas/LanDrop!';
   input.value = '';
 }}
 </script>
@@ -229,8 +245,13 @@ async function uploadFiles() {{
                 total += len(chunk)
                 if remaining > 0:
                     remaining -= len(chunk)
+                if self.on_progress_callback and length > 0:
+                    pct = int((total / length) * 100)
+                    self.on_progress_callback(f"Recibiendo: {safe_name}", pct)
 
         self.registry.add_received(dest.name, total, dest)
+        if self.on_progress_callback:
+            self.on_progress_callback(f"✓ Recibido: {dest.name} (100%)", 100)
         if self.on_received_callback:
             self.on_received_callback()
         self._send_text(200, "OK")
@@ -252,7 +273,7 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 class PeerListener(ServiceListener):
     def __init__(self, on_change):
         self.on_change = on_change
-        self.peers = {}  # name -> (host, port)
+        self.peers = {}
         self.lock = threading.Lock()
 
     def add_service(self, zc, type_, name):
@@ -283,7 +304,7 @@ class LanDropApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("LanDrop · PC")
-        self.root.geometry("520x680")
+        self.root.geometry("540x760")
         self.root.configure(bg="#0E1015")
 
         self.registry = SharedRegistry()
@@ -292,7 +313,7 @@ class LanDropApp:
 
         self._build_ui()
         self._start_services()
-        self.root.after(150, self._poll_queue)
+        self.root.after(100, self._poll_queue)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _build_ui(self):
@@ -303,22 +324,21 @@ class LanDropApp:
         accent = "#38BDF8"
 
         header = tk.Frame(self.root, bg=bg)
-        header.pack(fill="x", padx=20, pady=(18, 10))
+        header.pack(fill="x", padx=20, pady=(16, 8))
         tk.Label(header, text="LANDROP", fg=fg, bg=bg, font=("Segoe UI", 16, "bold")).pack()
-        self.ip_label = tk.Label(
+        tk.Label(
             header,
             text=f"Red local · http://{self.local_ip}:{PORT}",
             fg=accent,
             bg=bg,
             font=("Segoe UI", 10),
-        )
-        self.ip_label.pack(pady=(2, 0))
+        ).pack(pady=(2, 0))
 
-        # Archivos a enviar
+        # 1. Archivos
         send_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
-        send_card.pack(fill="x", padx=20, pady=8)
+        send_card.pack(fill="x", padx=20, pady=6)
         tk.Label(send_card, text="1. ARCHIVOS A ENVIAR", fg=muted, bg=card, font=("Segoe UI", 9, "bold")).pack(
-            anchor="w", padx=14, pady=(12, 6)
+            anchor="w", padx=14, pady=(10, 6)
         )
         tk.Button(
             send_card,
@@ -333,45 +353,74 @@ class LanDropApp:
         self.files_label = tk.Label(
             send_card, text="Ningún archivo seleccionado", fg=muted, bg=card, font=("Segoe UI", 9), justify="left"
         )
-        self.files_label.pack(anchor="w", padx=14, pady=(0, 12))
+        self.files_label.pack(anchor="w", padx=14, pady=(0, 10))
 
-        # Dispositivos LAN detectados
+        # 2. IP manual + Detectados
         peers_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
-        peers_card.pack(fill="x", padx=20, pady=8)
+        peers_card.pack(fill="x", padx=20, pady=6)
         tk.Label(
             peers_card,
-            text="2. DISPOSITIVOS EN TU WIFI / ETHERNET (NSD)",
+            text="2. ENVIAR POR IP MANUAL O DETECTADOS EN RED",
             fg=muted,
             bg=card,
             font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w", padx=14, pady=(12, 6))
+        ).pack(anchor="w", padx=14, pady=(10, 6))
+
+        ip_row = tk.Frame(peers_card, bg=card)
+        ip_row.pack(fill="x", padx=14, pady=(0, 8))
+        self.manual_ip_var = tk.StringVar()
+        ip_entry = tk.Entry(
+            ip_row,
+            textvariable=self.manual_ip_var,
+            bg="#0E1015",
+            fg=fg,
+            insertbackground=fg,
+            relief="flat",
+            font=("Segoe UI", 10),
+        )
+        ip_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
+        tk.Button(
+            ip_row,
+            text="Enviar a IP",
+            bg=accent,
+            fg=bg,
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            cursor="hand2",
+            command=self._send_to_manual_ip,
+        ).pack(side="right")
 
         self.peers_frame = tk.Frame(peers_card, bg=card)
-        self.peers_frame.pack(fill="x", padx=14, pady=(0, 12))
+        self.peers_frame.pack(fill="x", padx=14, pady=(0, 10))
         self._render_peers([])
 
-        self.status_label = tk.Label(self.root, text="", fg="#2ED573", bg=bg, font=("Segoe UI", 10, "bold"))
-        self.status_label.pack(pady=(4, 4))
+        # Barra de progreso + porcentaje
+        prog_card = tk.Frame(self.root, bg=bg)
+        prog_card.pack(fill="x", padx=20, pady=4)
+        self.status_label = tk.Label(prog_card, text="", fg="#2ED573", bg=bg, font=("Segoe UI", 10, "bold"))
+        self.status_label.pack(anchor="w")
+        self.progress_bar = ttk.Progressbar(prog_card, mode="determinate", maximum=100)
+        self.progress_bar.pack(fill="x", pady=(4, 2))
 
-        # QR + Recibidos
+        # 3. QR + Recibidos
         qr_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
-        qr_card.pack(fill="both", expand=True, padx=20, pady=(8, 16))
+        qr_card.pack(fill="both", expand=True, padx=20, pady=(6, 14))
         tk.Label(
             qr_card,
-            text="3. CÓDIGO QR (ABRIR DESDE CELULAR) Y RECIBIDOS",
+            text="3. CÓDIGO QR (ESCANEAR CON EL CELULAR) Y RECIBIDOS",
             fg=muted,
             bg=card,
             font=("Segoe UI", 9, "bold"),
-        ).pack(anchor="w", padx=14, pady=(12, 8))
+        ).pack(anchor="w", padx=14, pady=(10, 8))
 
         bottom_row = tk.Frame(qr_card, bg=card)
-        bottom_row.pack(fill="both", expand=True, padx=14, pady=(0, 12))
+        bottom_row.pack(fill="both", expand=True, padx=14, pady=(0, 10))
 
-        qr_img = qrcode.make(f"http://{self.local_ip}:{PORT}").resize((150, 150))
+        qr_img = qrcode.make(f"http://{self.local_ip}:{PORT}").resize((155, 155))
         self.qr_photo = ImageTk.PhotoImage(qr_img)
         tk.Label(bottom_row, image=self.qr_photo, bg="white", bd=6).pack(side="left", anchor="n")
 
-        right_col = tk.Frame(right_parent := bottom_row, bg=card)
+        right_col = tk.Frame(bottom_row, bg=card)
         right_col.pack(side="left", fill="both", expand=True, padx=(14, 0))
         tk.Label(
             right_col,
@@ -404,6 +453,7 @@ class LanDropApp:
     def _start_services(self):
         LanDropHttpHandler.registry = self.registry
         LanDropHttpHandler.on_received_callback = lambda: self.ui_queue.put(("received", None))
+        LanDropHttpHandler.on_progress_callback = lambda lbl, pct: self.ui_queue.put(("progress", (lbl, pct)))
         self.httpd = ThreadedHTTPServer(("0.0.0.0", PORT), LanDropHttpHandler)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
@@ -430,11 +480,15 @@ class LanDropApp:
                     self._render_peers(self.listener.list_peers())
                 elif kind == "received":
                     self._render_received()
-                elif kind == "status":
-                    self.status_label.config(text=payload)
+                elif kind == "progress":
+                    label, pct = payload
+                    self.status_label.config(text=f"{label} · {pct}%", fg="#2ED573")
+                    self.progress_bar["value"] = pct
+                elif kind == "error":
+                    self.status_label.config(text=payload, fg="#FF4757")
         except queue.Empty:
             pass
-        self.root.after(150, self._poll_queue)
+        self.root.after(100, self._poll_queue)
 
     def _pick_files(self):
         paths = filedialog.askopenfilenames(title="Seleccionar archivos para enviar")
@@ -452,7 +506,7 @@ class LanDropApp:
         if not peers:
             tk.Label(
                 self.peers_frame,
-                text="Buscando dispositivos LanDrop en tu red local...",
+                text="Si no aparece automático, escribe arriba la IP del celular.",
                 fg="#8B93A7",
                 bg="#171A22",
                 font=("Segoe UI", 9),
@@ -462,7 +516,7 @@ class LanDropApp:
             row = tk.Frame(self.peers_frame, bg="#202430")
             row.pack(fill="x", pady=3)
             tk.Label(row, text=f"{name} ({host})", fg="#F3F5F8", bg="#202430", font=("Segoe UI", 9, "bold")).pack(
-                side="left", padx=10, pady=8
+                side="left", padx=10, pady=7
             )
             tk.Button(
                 row,
@@ -475,6 +529,19 @@ class LanDropApp:
                 command=lambda h=host, p=port, n=name: self._send_to_peer(h, p, n),
             ).pack(side="right", padx=8, pady=5)
 
+    def _send_to_manual_ip(self):
+        raw = self.manual_ip_var.get().strip()
+        raw = raw.replace("http://", "").replace("https://", "").split("/")[0]
+        if not raw:
+            self.status_label.config(text="Escribe la IP del destino (ej: 192.168.1.45)", fg="#FFA502")
+            return
+        if ":" in raw:
+            host, port_str = raw.split(":", 1)
+            port = int(port_str) if port_str.isdigit() else PORT
+        else:
+            host, port = raw, PORT
+        self._send_to_peer(host, port, host)
+
     def _send_to_peer(self, host, port, name):
         files = self.registry.get_files()
         if not files:
@@ -482,24 +549,35 @@ class LanDropApp:
             return
 
         def worker():
-            import urllib.request
             for idx, item in enumerate(files, 1):
-                self.ui_queue.put(("status", f"Enviando ({idx}/{len(files)}): {item['name']}..."))
+                total_size = item["size"]
+                self.ui_queue.put(("progress", (f"Enviando ({idx}/{len(files)}): {item['name']}", 0)))
                 try:
-                    url = f"http://{host}:{port}/api/send"
-                    headers = {
-                        "Content-Type": "application/octet-stream",
-                        "Content-Length": str(item["size"]),
-                        "X-File-Name": urllib.parse.quote(item["name"]),
-                    }
+                    conn = http.client.HTTPConnection(host, port, timeout=60)
+                    conn.putrequest("POST", "/api/send")
+                    conn.putheader("Content-Type", "application/octet-stream")
+                    conn.putheader("Content-Length", str(total_size))
+                    conn.putheader("X-File-Name", urllib.parse.quote(item["name"]))
+                    conn.endheaders()
+
+                    sent = 0
                     with open(item["path"], "rb") as f:
-                        req = urllib.request.Request(url, data=f, headers=headers, method="POST")
-                        with urllib.request.urlopen(req, timeout=60) as resp:
-                            resp.read()
+                        while True:
+                            chunk = f.read(CHUNK_SIZE)
+                            if not chunk:
+                                break
+                            conn.send(chunk)
+                            sent += len(chunk)
+                            pct = int((sent / total_size) * 100) if total_size > 0 else 100
+                            self.ui_queue.put(("progress", (f"Enviando ({idx}/{len(files)}): {item['name']}", pct)))
+
+                    resp = conn.getresponse()
+                    resp.read()
+                    conn.close()
                 except Exception as e:
-                    self.ui_queue.put(("status", f"Error enviando a {name}: {e}"))
+                    self.ui_queue.put(("error", f"Error enviando a {name}: {e}"))
                     return
-            self.ui_queue.put(("status", f"¡Enviado a {name}!"))
+            self.ui_queue.put(("progress", (f"✓ Completado hacia {name}", 100)))
 
         threading.Thread(target=worker, daemon=True).start()
 

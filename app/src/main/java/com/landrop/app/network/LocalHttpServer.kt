@@ -30,13 +30,11 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 
-/**
- * Servidor HTTP local de alto rendimiento con streaming directo por bloques (128 KB)
- * para transferencias a máxima velocidad LAN (Wi-Fi, Ethernet o Wi-Fi Direct).
- * Permite:
- *  - Descargar y subir archivos desde cualquier PC/Mac/iPhone vía navegador + QR.
- *  - Recibir archivos directos desde otro Android o PC con LanDrop.
- */
+data class TransferProgressState(
+    val label: String,
+    val progress: Float? // null = indeterminado, 0f..1f = porcentaje exacto
+)
+
 class LocalHttpServer(
     private val context: Context,
     private val scope: CoroutineScope
@@ -54,6 +52,9 @@ class LocalHttpServer(
 
     private val _receivedFiles = MutableStateFlow<List<ReceivedFileItem>>(emptyList())
     val receivedFiles: StateFlow<List<ReceivedFileItem>> = _receivedFiles.asStateFlow()
+
+    private val _receiveProgress = MutableStateFlow<TransferProgressState?>(null)
+    val receiveProgress: StateFlow<TransferProgressState?> = _receiveProgress.asStateFlow()
 
     fun setSharedFiles(files: List<SharedFileItem>) {
         _sharedFiles.value = files
@@ -178,20 +179,34 @@ class LocalHttpServer(
   </div>
 </div>
 <script>
+function uploadSingle(file, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/upload', true);
+    xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
+    };
+    xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject();
+    xhr.onerror = () => reject();
+    xhr.send(file);
+  });
+}
 async function uploadFiles() {
   const input = document.getElementById('picker');
   const status = document.getElementById('status');
   if (!input.files.length) { status.textContent = 'Selecciona al menos un archivo.'; return; }
   for (const file of input.files) {
-    status.textContent = 'Enviando ' + file.name + '...';
-    const res = await fetch('/upload', {
-      method: 'POST',
-      headers: { 'X-File-Name': encodeURIComponent(file.name) },
-      body: file
-    });
-    if (!res.ok) { status.textContent = 'Error enviando ' + file.name; return; }
+    try {
+      await uploadSingle(file, (pct) => {
+        status.textContent = 'Enviando ' + file.name + ' (' + pct + '%)';
+      });
+    } catch {
+      status.textContent = 'Error enviando ' + file.name;
+      return;
+    }
   }
-  status.textContent = '¡Enviado correctamente a Descargas del teléfono!';
+  status.textContent = '¡Enviado correctamente (100%) a Descargas/LanDrop!';
   input.value = '';
 }
 </script>
@@ -238,7 +253,9 @@ async function uploadFiles() {
         output: OutputStream
     ) {
         val safeName = rawFileName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
+        _receiveProgress.value = TransferProgressState("Recibiendo: $safeName", if (contentLength > 0) 0f else null)
         val savedBytes = saveToDownloads(safeName, input, contentLength)
+        _receiveProgress.value = null
         if (savedBytes >= 0) {
             val item = ReceivedFileItem(
                 name = safeName,
@@ -265,14 +282,14 @@ async function uploadFiles() {
                 val resolver = context.contentResolver
                 val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return -1L
                 resolver.openOutputStream(uri)?.use { out ->
-                    total = copyExact(input, out, buf, contentLength)
+                    total = copyExact(fileName, input, out, buf, contentLength)
                 }
             } else {
                 @Suppress("DEPRECATION")
                 val dir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "LanDrop")
                 dir.mkdirs()
                 FileOutputStream(File(dir, fileName)).use { out ->
-                    total = copyExact(input, out, buf, contentLength)
+                    total = copyExact(fileName, input, out, buf, contentLength)
                 }
             }
             total
@@ -280,6 +297,7 @@ async function uploadFiles() {
     }
 
     private fun copyExact(
+        fileName: String,
         input: InputStream,
         out: OutputStream,
         buf: ByteArray,
@@ -293,6 +311,12 @@ async function uploadFiles() {
             if (read <= 0) break
             out.write(buf, 0, read)
             total += read
+            if (contentLength > 0) {
+                _receiveProgress.value = TransferProgressState(
+                    label = "Recibiendo: $fileName",
+                    progress = (total.toFloat() / contentLength).coerceIn(0f, 1f)
+                )
+            }
         }
         return total
     }
@@ -309,7 +333,7 @@ async function uploadFiles() {
                 requestMethod = "POST"
                 doOutput = true
                 connectTimeout = 10000
-                readTimeout = 30000
+                readTimeout = 60000
                 setRequestProperty("Content-Type", "application/octet-stream")
                 setRequestProperty("X-File-Name", URLEncoder.encode(file.name, "UTF-8"))
                 if (file.sizeBytes > 0) {
