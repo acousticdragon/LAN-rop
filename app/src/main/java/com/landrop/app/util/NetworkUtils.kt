@@ -9,6 +9,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 
 data class SharedFileItem(
@@ -26,24 +27,31 @@ data class ReceivedFileItem(
 
 object NetworkUtils {
 
+    private val ignoredPrefixes = listOf("lo", "tun", "tap", "ppp", "rmnet", "ccmni", "v4-rmnet", "dummy")
+
+    private fun interfacePriority(name: String): Int? {
+        val low = name.lowercase()
+        if (ignoredPrefixes.any { low.startsWith(it) }) return null
+        return when {
+            low.startsWith("eth") -> 1
+            low.startsWith("wlan") -> 2
+            low.startsWith("p2p") -> 3
+            low.startsWith("ap") || low.startsWith("swlan") -> 4
+            else -> 5
+        }
+    }
+
     fun getBestLocalIpAddress(): String? {
         val candidates = mutableListOf<Pair<Int, String>>()
         runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
             for (iface in interfaces) {
                 if (!iface.isUp || iface.isLoopback) continue
-                val name = iface.name.lowercase()
-                val priority = when {
-                    name.startsWith("eth") -> 1
-                    name.startsWith("wlan") -> 2
-                    name.startsWith("p2p") -> 3
-                    name.startsWith("ap") || name.startsWith("swlan") -> 4
-                    else -> 5
-                }
+                val prio = interfacePriority(iface.name) ?: continue
                 for (addr in iface.inetAddresses) {
-                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                    if (!addr.isLoopbackAddress && !addr.isLinkLocalAddress && addr is Inet4Address) {
                         val host = addr.hostAddress ?: continue
-                        candidates.add(priority to host)
+                        candidates.add(prio to host)
                     }
                 }
             }
@@ -51,24 +59,66 @@ object NetworkUtils {
         return candidates.minByOrNull { it.first }?.second
     }
 
+    fun getAllLocalIpv4Addresses(): Set<String> {
+        val result = mutableSetOf<String>()
+        runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return result
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses) {
+                    if (!addr.isLoopbackAddress && addr is Inet4Address) {
+                        addr.hostAddress?.let { result.add(it) }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    fun getBroadcastAddresses(): List<InetAddress> {
+        val list = mutableListOf<InetAddress>()
+        runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces()
+            if (interfaces != null) {
+                for (iface in interfaces) {
+                    if (!iface.isUp || iface.isLoopback) continue
+                    if (interfacePriority(iface.name) == null) continue
+                    for (ia in iface.interfaceAddresses) {
+                        val bcast = ia.broadcast
+                        if (bcast != null && ia.address is Inet4Address) {
+                            list.add(bcast)
+                        }
+                    }
+                }
+            }
+        }
+        runCatching { list.add(InetAddress.getByName("255.255.255.255")) }
+        return list.distinctBy { it.hostAddress }
+    }
+
     fun getConnectionLabel(): String {
+        val candidates = mutableListOf<Pair<Int, String>>()
         runCatching {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "Sin red"
             for (iface in interfaces) {
                 if (!iface.isUp || iface.isLoopback) continue
-                val hasIpv4 = iface.inetAddresses.toList().any { !it.isLoopbackAddress && it is Inet4Address }
+                val prio = interfacePriority(iface.name) ?: continue
+                val hasIpv4 = iface.inetAddresses.toList().any {
+                    !it.isLoopbackAddress && !it.isLinkLocalAddress && it is Inet4Address
+                }
                 if (!hasIpv4) continue
-                val name = iface.name.lowercase()
-                return when {
-                    name.startsWith("eth") -> "Cable Ethernet"
-                    name.startsWith("wlan") -> "Red Wi-Fi"
-                    name.startsWith("p2p") -> "Wi-Fi Direct"
-                    name.startsWith("ap") || name.startsWith("swlan") -> "Hotspot Local"
+                val low = iface.name.lowercase()
+                val label = when {
+                    low.startsWith("eth") -> "Cable Ethernet"
+                    low.startsWith("wlan") -> "Red Wi-Fi"
+                    low.startsWith("p2p") -> "Wi-Fi Direct"
+                    low.startsWith("ap") || low.startsWith("swlan") -> "Hotspot Local"
                     else -> "Red Local"
                 }
+                candidates.add(prio to label)
             }
         }
-        return "Sin red"
+        return candidates.minByOrNull { it.first }?.second ?: "Sin red"
     }
 
     fun resolveFileMeta(context: Context, uri: Uri): Pair<String, Long> {

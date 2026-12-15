@@ -38,6 +38,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -116,10 +119,15 @@ fun LanDropScreen(
     onBrowseSaveFolderChange: (SaveFolderOption) -> Unit,
     onBrowseConnectHost: (String, Int, String) -> Unit,
     onBrowseNavigatePath: (String) -> Unit,
+    thumbnailCache: Map<String, ImageBitmap>,
+    onRequestThumbnail: (String) -> Unit,
+    thumbnailCache: Map<String, ImageBitmap>,
+    onRequestThumbnail: (String) -> Unit,
     onToggleRemoteSelection: (String) -> Unit,
     onCopySelectedRemoteFiles: () -> Unit,
     onCloseRemoteBrowser: () -> Unit
 ) {
+    var previewEntry by remember { mutableStateOf<Pair<String, ImageBitmap>?>(null) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -227,6 +235,8 @@ fun LanDropScreen(
                     onScanQr = onScanQr,
                     onBrowseConnectHost = onBrowseConnectHost,
                     onBrowseNavigatePath = onBrowseNavigatePath,
+                    thumbnailCache = thumbnailCache,
+                    onRequestThumbnail = onRequestThumbnail,
                     onToggleRemoteSelection = onToggleRemoteSelection,
                     onCopySelectedRemoteFiles = onCopySelectedRemoteFiles,
                     onCloseRemoteBrowser = onCloseRemoteBrowser
@@ -569,9 +579,13 @@ private fun BrowseTabContent(
                     Text(text = "Carpeta vacía.", color = TextMuted, fontSize = 12.sp)
                 } else {
                     browseListing.entries.forEach { entry ->
+                        val thumb = thumbnailCache[entry.path]
                         RemoteEntryRow(
                             entry = entry,
                             selected = selectedRemotePaths.contains(entry.path),
+                            thumbnail = thumb,
+                            onRequestThumbnail = { onRequestThumbnail(entry.path) },
+                            onPreviewThumb = { img -> previewEntry = entry.name to img },
                             onOpenDir = { onBrowseNavigatePath(entry.path) },
                             onToggleSelect = { onToggleRemoteSelection(entry.path) }
                         )
@@ -581,15 +595,60 @@ private fun BrowseTabContent(
             }
         }
     }
+
+    val pv = previewEntry
+    if (pv != null) {
+        AlertDialog(
+            onDismissRequest = { previewEntry = null },
+            containerColor = SurfaceDark,
+            title = { Text(pv.first, color = TextPrimary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+            text = {
+                Image(
+                    bitmap = pv.second,
+                    contentDescription = pv.first,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(240.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { previewEntry = null }) {
+                    Text("Cerrar", color = AccentBlue)
+                }
+            }
+        )
+    }
+}
+
+private fun isMediaPreviewable(name: String): Boolean {
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return ext in setOf("jpg", "jpeg", "png", "webp", "bmp", "gif", "heic", "mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v")
+}
+
+private fun isVideoName(name: String): Boolean {
+    val ext = name.substringAfterLast('.', "").lowercase()
+    return ext in setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v")
 }
 
 @Composable
 private fun RemoteEntryRow(
     entry: RemoteFileEntry,
     selected: Boolean,
+    thumbnail: ImageBitmap?,
+    onRequestThumbnail: () -> Unit,
+    onPreviewThumb: (ImageBitmap) -> Unit,
     onOpenDir: () -> Unit,
     onToggleSelect: () -> Unit
 ) {
+    val previewable = !entry.isDir && isMediaPreviewable(entry.name)
+    LaunchedEffect(entry.path) {
+        if (previewable && thumbnail == null) {
+            onRequestThumbnail()
+        }
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -606,8 +665,35 @@ private fun RemoteEntryRow(
                 colors = CheckboxDefaults.colors(checkedColor = SuccessGreen)
             )
         } else {
-            Text(text = "📁", fontSize = 16.sp, modifier = Modifier.padding(horizontal = 10.dp))
+            Text(text = "📁", fontSize = 18.sp, modifier = Modifier.padding(horizontal = 10.dp))
         }
+
+        if (previewable) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(BgDark)
+                    .clickable { if (thumbnail != null) onPreviewThumb(thumbnail) else onToggleSelect() },
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumbnail != null) {
+                    Image(
+                        bitmap = thumbnail,
+                        contentDescription = entry.name,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (isVideoName(entry.name)) {
+                        Text(text = "▶", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold)
+                    }
+                } else {
+                    Text(text = if (isVideoName(entry.name)) "🎬" else "🖼️", fontSize = 16.sp)
+                }
+            }
+            Spacer(modifier = Modifier.size(10.dp))
+        }
+
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = entry.name,

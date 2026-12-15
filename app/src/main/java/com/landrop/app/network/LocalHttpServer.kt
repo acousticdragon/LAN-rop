@@ -2,9 +2,15 @@ package com.landrop.app.network
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import android.webkit.MimeTypeMap
 import com.landrop.app.screen.ScreenCaptureService
 import com.landrop.app.util.NetworkUtils
 import com.landrop.app.util.ReceivedFileItem
@@ -148,7 +154,7 @@ class LocalHttpServer(
     private fun handleClient(socket: Socket) {
         socket.use { s ->
             s.tcpNoDelay = true
-            s.soTimeout = 120000
+            s.soTimeout = 300000
             val senderIp = s.inetAddress?.hostAddress ?: "desconocida"
             val input = BufferedInputStream(s.getInputStream(), CHUNK_SIZE)
             val output = BufferedOutputStream(s.getOutputStream(), CHUNK_SIZE)
@@ -219,6 +225,15 @@ class LocalHttpServer(
                     } else {
                         val requestedPath = parseQueryParam(query, "path")
                         serveBrowseDownload(requestedPath, output)
+                    }
+                }
+                method == "GET" && path == "/api/browse/thumb" -> {
+                    val token = headers["x-browse-token"]
+                    if (token == null || !validBrowseTokens.containsKey(token)) {
+                        sendTextResponse(output, 403, "Forbidden", "Sesión de exploración no autorizada")
+                    } else {
+                        val requestedPath = parseQueryParam(query, "path")
+                        serveBrowseThumbnail(requestedPath, output)
                     }
                 }
                 else -> sendTextResponse(output, 404, "Not Found", "Ruta no encontrada")
@@ -363,6 +378,68 @@ class LocalHttpServer(
             "Connection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
         output.write(header)
         output.write(bytes)
+    }
+
+    private fun serveBrowseThumbnail(requestedPath: String?, output: OutputStream) {
+        val target = resolveSafeBrowseTarget(requestedPath)
+        if (target == null || !target.exists() || !target.isFile || !target.canRead()) {
+            sendTextResponse(output, 404, "Not Found", "Archivo no accesible")
+            return
+        }
+        val ext = target.extension.lowercase()
+        val isImage = ext in setOf("jpg", "jpeg", "png", "webp", "bmp", "gif", "heic")
+        val isVideo = ext in setOf("mp4", "mkv", "mov", "avi", "webm", "3gp", "m4v")
+        if (!isImage && !isVideo) {
+            sendTextResponse(output, 404, "Not Found", "Sin vista previa")
+            return
+        }
+
+        val jpgBytes = runCatching {
+            val bmp: Bitmap? = if (isImage) {
+                val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(target.canonicalPath, opts)
+                val maxDim = maxOf(opts.outWidth, opts.outHeight).coerceAtLeast(1)
+                val sample = (maxDim / 240).coerceAtLeast(1)
+                val decOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+                BitmapFactory.decodeFile(target.canonicalPath, decOpts)
+            } else {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(target.canonicalPath)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(
+                            1_000_000L,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            240,
+                            240
+                        ) ?: retriever.frameAtTime
+                    } else {
+                        retriever.frameAtTime
+                    }
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }
+            if (bmp == null) null
+            else {
+                val baos = java.io.ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 72, baos)
+                bmp.recycle()
+                baos.toByteArray()
+            }
+        }.getOrNull()
+
+        if (jpgBytes == null || jpgBytes.isEmpty()) {
+            sendTextResponse(output, 404, "Not Found", "No se pudo generar miniatura")
+            return
+        }
+
+        val header = ("HTTP/1.1 200 OK\r\n" +
+            "Content-Type: image/jpeg\r\n" +
+            "Content-Length: ${jpgBytes.size}\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
+        output.write(header)
+        output.write(jpgBytes)
     }
 
     private fun serveBrowseDownload(requestedPath: String?, output: OutputStream) {
@@ -654,20 +731,38 @@ async function uploadFiles() {
             var total = 0L
             val buf = ByteArray(CHUNK_SIZE)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val (collection, baseDir) = when (folder) {
-                    SaveFolderOption.DOWNLOADS -> MediaStore.Downloads.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_DOWNLOADS
-                    SaveFolderOption.DOCUMENTS -> MediaStore.Files.getContentUri("external") to Environment.DIRECTORY_DOCUMENTS
-                    SaveFolderOption.PICTURES -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_PICTURES
-                }
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$baseDir/${folder.subPath}")
+                val ext = fileName.substringAfterLast('.', "").lowercase()
+                val detectedMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                    ?: "application/octet-stream"
+                val (collection, baseDir) = when {
+                    folder == SaveFolderOption.PICTURES && detectedMime.startsWith("image/") ->
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_PICTURES
+                    folder == SaveFolderOption.DOCUMENTS && !detectedMime.startsWith("video/") && !detectedMime.startsWith("image/") ->
+                        MediaStore.Files.getContentUri("external") to Environment.DIRECTORY_DOCUMENTS
+                    else ->
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI to Environment.DIRECTORY_DOWNLOADS
                 }
                 val resolver = context.contentResolver
-                val uri = resolver.insert(collection, values) ?: return -1L
-                resolver.openOutputStream(uri)?.use { out ->
-                    total = copyExact(input, out, buf, contentLength, onProgress)
+                val primaryValues = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                    put(MediaStore.MediaColumns.MIME_TYPE, detectedMime)
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, "$baseDir/${folder.subPath}")
+                }
+                val uri = runCatching { resolver.insert(collection, primaryValues) }.getOrNull()
+                    ?: runCatching {
+                        val fallbackValues = ContentValues().apply {
+                            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                            put(MediaStore.MediaColumns.MIME_TYPE, detectedMime)
+                            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/${folder.subPath}")
+                        }
+                        resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, fallbackValues)
+                    }.getOrNull()
+                    ?: return -1L
+                resolver.openOutputStream(uri)?.use { rawOut ->
+                    BufferedOutputStream(rawOut, CHUNK_SIZE).use { out ->
+                        total = copyExact(input, out, buf, contentLength, onProgress)
+                        out.flush()
+                    }
                 }
             } else {
                 val dirType = when (folder) {
@@ -711,7 +806,7 @@ async function uploadFiles() {
                 }
             }
         }
-        return total
+        return if (contentLength > 0 && total < contentLength) -1L else total
     }
 
     fun requestBrowseAccess(host: String, port: Int): String? {
@@ -793,6 +888,34 @@ async function uploadFiles() {
         }
     }
 
+    fun fetchRemoteThumbnail(
+        host: String,
+        port: Int,
+        token: String,
+        remotePath: String
+    ): ImageBitmap? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encodedPath = URLEncoder.encode(remotePath, "UTF-8")
+            val url = URL("http://$host:$port/api/browse/thumb?path=$encodedPath")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5000
+                readTimeout = 8000
+                setRequestProperty("Connection", "close")
+                setRequestProperty("X-Browse-Token", token)
+            }
+            if (conn.responseCode !in 200..299) return null
+            val bytes = conn.inputStream.use { it.readBytes() }
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            bmp.asImageBitmap()
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
     fun downloadRemoteFile(
         host: String,
         port: Int,
@@ -810,7 +933,7 @@ async function uploadFiles() {
             conn = (url.openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = 10000
-                readTimeout = 120000
+                readTimeout = 300000
                 setRequestProperty("Connection", "close")
                 setRequestProperty("X-Browse-Token", token)
             }
@@ -872,8 +995,8 @@ async function uploadFiles() {
     }
 
     fun resolveExactSize(file: SharedFileItem): Long {
-        if (file.sizeBytes > 0L) return file.sizeBytes
         var counted = 0L
+        var ok = false
         runCatching {
             context.contentResolver.openInputStream(file.uri)?.use { stream ->
                 val tmp = ByteArray(CHUNK_SIZE)
@@ -882,9 +1005,10 @@ async function uploadFiles() {
                     if (r <= 0) break
                     counted += r
                 }
+                ok = true
             }
         }
-        return counted
+        return if (ok) counted else file.sizeBytes.coerceAtLeast(0L)
     }
 
     fun sendFileToPeer(
@@ -903,7 +1027,7 @@ async function uploadFiles() {
                 doOutput = true
                 useCaches = false
                 connectTimeout = 10000
-                readTimeout = 120000
+                readTimeout = 300000
                 setRequestProperty("Connection", "close")
                 setRequestProperty("Content-Type", "application/octet-stream")
                 setRequestProperty("X-File-Name", URLEncoder.encode(file.name, "UTF-8"))

@@ -21,6 +21,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -90,6 +91,8 @@ class MainActivity : ComponentActivity() {
                 var browseError by remember { mutableStateOf<String?>(null) }
                 var browseSaveFolder by remember { mutableStateOf(SaveFolderOption.DOWNLOADS) }
                 var selectedRemotePaths by remember { mutableStateOf<Set<String>>(emptySet()) }
+                val thumbnailCache = remember { mutableStateMapOf<String, ImageBitmap>() }
+                val thumbnailInFlight = remember { mutableSetOf<String>() }
 
                 val sharedFiles by httpServer.sharedFiles.collectAsStateWithLifecycle()
                 val receivedFiles by httpServer.receivedFiles.collectAsStateWithLifecycle()
@@ -296,6 +299,11 @@ class MainActivity : ComponentActivity() {
                         var allOk = true
                         var rejected = false
                         for ((idx, file) in sharedFiles.withIndex()) {
+                            withContext(Dispatchers.Main) {
+                                transferIsError = false
+                                transferStatus = "Preparando ${file.name}..."
+                                transferProgress = null
+                            }
                             val exactSize = httpServer.resolveExactSize(file)
                             withContext(Dispatchers.Main) {
                                 transferIsError = false
@@ -472,6 +480,22 @@ class MainActivity : ComponentActivity() {
                         onBrowseNavigatePath = { newPath ->
                             val t = browseTarget ?: return@LanDropScreen
                             connectAndBrowse(t.first, t.second, t.third, newPath)
+                        },
+                        thumbnailCache = thumbnailCache,
+                        onRequestThumbnail = { remotePath ->
+                            val t = browseTarget
+                            val tok = t?.let { remoteBrowseTokens["${it.first}:${it.second}"] }
+                            if (t != null && tok != null && !thumbnailCache.containsKey(remotePath) && thumbnailInFlight.add(remotePath)) {
+                                lifecycleScope.launch(Dispatchers.IO) {
+                                    val img = httpServer.fetchRemoteThumbnail(t.first, t.second, tok, remotePath)
+                                    withContext(Dispatchers.Main) {
+                                        thumbnailInFlight.remove(remotePath)
+                                        if (img != null) {
+                                            thumbnailCache[remotePath] = img
+                                        }
+                                    }
+                                }
+                            }
                         },
                         onToggleRemoteSelection = { path ->
                             selectedRemotePaths = if (selectedRemotePaths.contains(path)) {

@@ -5,6 +5,8 @@ import io
 import json
 import os
 import queue
+import shutil
+import subprocess
 import string
 import socket
 import socketserver
@@ -23,6 +25,7 @@ from PIL import Image, ImageTk
 from zeroconf import ServiceBrowser, ServiceInfo, ServiceListener, Zeroconf
 
 PORT = 8080
+UDP_DISCOVERY_PORT = 8081
 CHUNK_SIZE = 128 * 1024
 SERVICE_TYPE = "_landrop._tcp.local."
 DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads" / "LanDrop"
@@ -208,6 +211,15 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
                 return
             req_path = query.get("path", [None])[0]
             self._serve_browse_download(req_path)
+        elif path == "/api/browse/thumb":
+            token = self.headers.get("X-Browse-Token", "")
+            with self.registry.lock:
+                authorized = token in self.registry.valid_browse_tokens
+            if not authorized:
+                self._send_text(403, "Sesión de exploración no autorizada")
+                return
+            req_path = query.get("path", [None])[0]
+            self._serve_browse_thumb(req_path)
         else:
             self._send_text(404, "Ruta no encontrada")
 
@@ -303,6 +315,52 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(payload)
+
+    def _serve_browse_thumb(self, raw_path):
+        if not raw_path:
+            self._send_text(404, "Ruta inválida")
+            return
+        target = self._resolve_browse_path(raw_path)
+        if not target.exists() or not target.is_file():
+            self._send_text(404, "Archivo no accesible")
+            return
+        ext = target.suffix.lower()
+        img_exts = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif"}
+        vid_exts = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".wmv", ".m4v"}
+        jpg = None
+        if ext in img_exts:
+            try:
+                with Image.open(target) as im:
+                    im = im.convert("RGB")
+                    im.thumbnail((240, 240), Image.BILINEAR)
+                    buf = io.BytesIO()
+                    im.save(buf, format="JPEG", quality=72)
+                    jpg = buf.getvalue()
+            except Exception:
+                jpg = None
+        elif ext in vid_exts:
+            ffmpeg = shutil.which("ffmpeg")
+            if ffmpeg:
+                try:
+                    proc = subprocess.run(
+                        [ffmpeg, "-y", "-ss", "00:00:01", "-i", str(target), "-vframes", "1", "-vf", "scale=240:-1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        timeout=6,
+                    )
+                    if proc.returncode == 0 and proc.stdout:
+                        jpg = proc.stdout
+                except Exception:
+                    jpg = None
+        if not jpg:
+            self._send_text(404, "Sin vista previa")
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Content-Length", str(len(jpg)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(jpg)
 
     def _serve_browse_download(self, raw_path):
         if not raw_path:
@@ -539,7 +597,7 @@ async function uploadFiles() {{
 
         target_dir.mkdir(parents=True, exist_ok=True)
         raw_name = self.headers.get("X-File-Name") or f"archivo_{int(time.time())}"
-        decoded_name = urllib.parse.unquote(raw_name)
+        decoded_name = urllib.parse.unquote_plus(raw_name)
         safe_name = "".join("_" if c in '\\/:*?"<>|' else c for c in decoded_name)
         dest = target_dir / safe_name
         if dest.exists():
@@ -547,6 +605,7 @@ async function uploadFiles() {{
 
         length = int(self.headers.get("Content-Length", "-1"))
         total = 0
+        last_pct = -1
         with open(dest, "wb") as out:
             if length >= 0:
                 remaining = length
@@ -558,7 +617,10 @@ async function uploadFiles() {{
                     total += len(chunk)
                     remaining -= len(chunk)
                     if self.on_progress_callback and length > 0:
-                        self.on_progress_callback(f"Recibiendo: {safe_name}", int((total / length) * 100))
+                        pct = int((total / length) * 100)
+                        if pct != last_pct:
+                            last_pct = pct
+                            self.on_progress_callback(f"Recibiendo: {safe_name}", pct)
             else:
                 while True:
                     chunk = self.rfile.read(CHUNK_SIZE)
@@ -684,8 +746,9 @@ class RemoteBrowserWindow:
 
         self.win = tk.Toplevel(parent)
         self.win.title(f"LanDrop · Explorar archivos de {label}")
-        self.win.geometry("680x540")
+        self.win.geometry("820x560")
         self.win.configure(bg="#0E1015")
+        self.preview_photo = None
 
         top = tk.Frame(self.win, bg="#171A22")
         top.pack(fill="x", padx=12, pady=(12, 6))
@@ -697,8 +760,11 @@ class RemoteBrowserWindow:
         self.roots_frame = tk.Frame(self.win, bg="#0E1015")
         self.roots_frame.pack(fill="x", padx=12, pady=(0, 6))
 
-        list_frame = tk.Frame(self.win, bg="#171A22")
-        list_frame.pack(fill="both", expand=True, padx=12, pady=4)
+        main_split = tk.Frame(self.win, bg="#0E1015")
+        main_split.pack(fill="both", expand=True, padx=12, pady=4)
+
+        list_frame = tk.Frame(main_split, bg="#171A22")
+        list_frame.pack(side="left", fill="both", expand=True, padx=(0, 8))
         self.listbox = tk.Listbox(
             list_frame,
             selectmode="extended",
@@ -714,6 +780,25 @@ class RemoteBrowserWindow:
         sb.pack(side="right", fill="y")
         self.listbox.config(yscrollcommand=sb.set)
         self.listbox.bind("<Double-Button-1>", self._on_double_click)
+        self.listbox.bind("<<ListboxSelect>>", self._on_select_entry)
+
+        preview_frame = tk.Frame(main_split, bg="#171A22", width=230)
+        preview_frame.pack(side="right", fill="y")
+        preview_frame.pack_propagate(False)
+        tk.Label(preview_frame, text="VISTA PREVIA", fg="#8B93A7", bg="#171A22", font=("Segoe UI", 8, "bold")).pack(
+            anchor="w", padx=10, pady=(10, 6)
+        )
+        self.preview_img_lbl = tk.Label(
+            preview_frame,
+            text="Selecciona una imagen o video",
+            fg="#8B93A7",
+            bg="#0E1015",
+            font=("Segoe UI", 9),
+            wraplength=190,
+        )
+        self.preview_img_lbl.pack(fill="both", expand=True, padx=10, pady=(0, 6))
+        self.preview_meta_lbl = tk.Label(preview_frame, text="", fg="#F3F5F8", bg="#171A22", font=("Segoe UI", 8), wraplength=200)
+        self.preview_meta_lbl.pack(anchor="w", padx=10, pady=(0, 10))
 
         bottom = tk.Frame(self.win, bg="#0E1015")
         bottom.pack(fill="x", padx=12, pady=(6, 12))
@@ -808,6 +893,47 @@ class RemoteBrowserWindow:
         if self.parent_path:
             threading.Thread(target=self._connect_and_load, args=(self.parent_path,), daemon=True).start()
 
+    def _on_select_entry(self, _event):
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        entry = self.current_entries[sel[-1]]
+        if entry["isDir"]:
+            self.preview_img_lbl.config(image="", text="Carpeta")
+            self.preview_meta_lbl.config(text=entry["name"])
+            return
+        self.preview_meta_lbl.config(text=f"{entry['name']}\n{format_bytes(entry.get('size', 0))}")
+        ext = os.path.splitext(entry["name"])[1].lower()
+        if ext in {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".heic", ".mp4", ".mkv", ".mov", ".avi", ".webm", ".3gp", ".m4v"}:
+            self.preview_img_lbl.config(image="", text="Cargando miniatura...")
+            threading.Thread(target=self._load_preview, args=(entry["path"],), daemon=True).start()
+        else:
+            self.preview_img_lbl.config(image="", text="Sin vista previa")
+
+    def _load_preview(self, remote_path):
+        token = self.session_tokens.get(self.key)
+        if not token:
+            return
+        try:
+            q = urllib.parse.quote(remote_path)
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=8)
+            conn.request("GET", f"/api/browse/thumb?path={q}", headers={"X-Browse-Token": token, "Connection": "close"})
+            resp = conn.getresponse()
+            data = resp.read()
+            conn.close()
+            if not (200 <= resp.status < 300) or not data:
+                self.win.after(0, lambda: self.preview_img_lbl.config(image="", text="Sin vista previa"))
+                return
+            im = Image.open(io.BytesIO(data))
+            im.thumbnail((200, 200), Image.BILINEAR)
+            self.win.after(0, lambda img=im: self._show_preview_image(img))
+        except Exception:
+            self.win.after(0, lambda: self.preview_img_lbl.config(image="", text="Sin vista previa"))
+
+    def _show_preview_image(self, img):
+        self.preview_photo = ImageTk.PhotoImage(img)
+        self.preview_img_lbl.config(image=self.preview_photo, text="")
+
     def _on_double_click(self, _event):
         sel = self.listbox.curselection()
         if not sel:
@@ -839,7 +965,7 @@ class RemoteBrowserWindow:
             ))
             try:
                 q = urllib.parse.quote(f["path"])
-                conn = http.client.HTTPConnection(self.host, self.port, timeout=120)
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=300)
                 conn.request("GET", f"/api/browse/download?path={q}", headers={"X-Browse-Token": token, "Connection": "close"})
                 resp = conn.getresponse()
                 if not (200 <= resp.status < 300):
@@ -1230,8 +1356,69 @@ class LanDropApp:
         )
         self.zc.register_service(info)
         self.service_info = info
-        self.listener = PeerDiscoveryListener(lambda peers: self.ui_queue.put(("peers", peers)))
+        self.mdns_peers = {}
+        self.udp_peers = {}
+        self.listener = PeerDiscoveryListener(self._on_mdns_peers)
         self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, self.listener)
+        self.udp_running = True
+        threading.Thread(target=self._udp_listen_loop, daemon=True).start()
+        threading.Thread(target=self._udp_broadcast_loop, args=(f"LanDrop-{hostname}",), daemon=True).start()
+
+    def _on_mdns_peers(self, peers):
+        self.mdns_peers = {f"{p['host']}:{p['port']}": p for p in peers}
+        self._emit_merged_peers()
+
+    def _emit_merged_peers(self):
+        now = time.monotonic()
+        merged = dict(self.mdns_peers)
+        for k, (p, ts) in list(self.udp_peers.items()):
+            if now - ts > 25:
+                self.udp_peers.pop(k, None)
+            elif k not in merged:
+                merged[k] = p
+        self.ui_queue.put(("peers", list(merged.values())))
+
+    def _udp_listen_loop(self):
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.bind(("", UDP_DISCOVERY_PORT))
+            sock.settimeout(2.0)
+            self.udp_sock = sock
+            while self.udp_running:
+                try:
+                    data, addr = sock.recvfrom(1024)
+                    msg = data.decode("utf-8", errors="ignore").strip()
+                    if msg.startswith("LANDROP_HELLO|"):
+                        parts = msg.split("|")
+                        name = parts[1] if len(parts) > 1 and parts[1] else addr[0]
+                        port = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else PORT
+                        ip = addr[0]
+                        if ip != self.local_ip:
+                            self.udp_peers[f"{ip}:{port}"] = ({"name": name, "host": ip, "port": port}, time.monotonic())
+                            self._emit_merged_peers()
+                except socket.timeout:
+                    continue
+                except Exception:
+                    break
+        except Exception:
+            pass
+
+    def _udp_broadcast_loop(self, name):
+        payload = f"LANDROP_HELLO|{name}|{PORT}".encode("utf-8")
+        while self.udp_running:
+            try:
+                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+                sock.sendto(payload, ("255.255.255.255", UDP_DISCOVERY_PORT))
+                parts = self.local_ip.split(".")
+                if len(parts) == 4:
+                    sock.sendto(payload, (f"{parts[0]}.{parts[1]}.{parts[2]}.255", UDP_DISCOVERY_PORT))
+                sock.close()
+            except Exception:
+                pass
+            time.sleep(3)
 
     def _poll_queue(self):
         try:
@@ -1383,7 +1570,7 @@ class LanDropApp:
                     return
 
                 self.ui_queue.put(("progress", f"Enviando ({idx}/{len(files)}): {item['name']}", 0))
-                conn = http.client.HTTPConnection(peer["host"], peer["port"], timeout=120)
+                conn = http.client.HTTPConnection(peer["host"], peer["port"], timeout=300)
                 headers = {
                     "Content-Type": "application/octet-stream",
                     "Content-Length": str(item["size"]),
@@ -1397,6 +1584,7 @@ class LanDropApp:
                 conn.endheaders()
 
                 sent = 0
+                last_pct = -1
                 total = max(item["size"], 1)
                 with open(item["path"], "rb") as f:
                     while True:
@@ -1405,7 +1593,10 @@ class LanDropApp:
                             break
                         conn.send(chunk)
                         sent += len(chunk)
-                        self.ui_queue.put(("progress", f"Enviando: {item['name']}", int((sent / total) * 100)))
+                        pct = int((sent / total) * 100)
+                        if pct != last_pct:
+                            last_pct = pct
+                            self.ui_queue.put(("progress", f"Enviando: {item['name']}", pct))
 
                 resp = conn.getresponse()
                 resp.read()
@@ -1441,6 +1632,11 @@ class LanDropApp:
 
     def _on_close(self):
         self.registry.sharing_screen = False
+        self.udp_running = False
+        try:
+            self.udp_sock.close()
+        except Exception:
+            pass
         try:
             self.zc.unregister_service(self.service_info)
             self.zc.close()
