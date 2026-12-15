@@ -35,7 +35,7 @@ import java.nio.charset.StandardCharsets
  * para transferencias a máxima velocidad LAN (Wi-Fi, Ethernet o Wi-Fi Direct).
  * Permite:
  *  - Descargar y subir archivos desde cualquier PC/Mac/iPhone vía navegador + QR.
- *  - Recibir archivos directos desde otro Android con LanDrop.
+ *  - Recibir archivos directos desde otro Android o PC con LanDrop.
  */
 class LocalHttpServer(
     private val context: Context,
@@ -112,14 +112,8 @@ class LocalHttpServer(
                     val id = path.removePrefix("/download/")
                     serveFileDownload(id, output)
                 }
-                method == "POST" && path == "/api/send" -> {
+                method == "POST" && (path == "/api/send" || path == "/upload") -> {
                     val encodedName = headers["x-file-name"] ?: "archivo_${System.currentTimeMillis()}"
-                    val fileName = URLDecoder.decode(encodedName, "UTF-8")
-                    val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
-                    receiveRawStream(input, fileName, contentLength, output)
-                }
-                method == "POST" && path == "/upload" -> {
-                    val encodedName = headers["x-file-name"] ?: "subido_${System.currentTimeMillis()}"
                     val fileName = URLDecoder.decode(encodedName, "UTF-8")
                     val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
                     receiveRawStream(input, fileName, contentLength, output)
@@ -134,8 +128,7 @@ class LocalHttpServer(
         val filesHtml = if (_sharedFiles.value.isEmpty()) {
             """<p class="empty">El teléfono aún no seleccionó archivos para compartir, pero puedes enviarle archivos desde aquí abajo.</p>"""
         } else {
-            _sharedFiles.value.joinToString("
-") { item ->
+            _sharedFiles.value.joinToString("\n") { item ->
                 val sizeLabel = NetworkUtils.formatBytes(item.sizeBytes)
                 """<a class="file-card" href="/download/${item.id}">
                     <div>
@@ -205,15 +198,10 @@ async function uploadFiles() {
 </body>
 </html>"""
         val bytes = html.toByteArray(StandardCharsets.UTF_8)
-        val header = ("HTTP/1.1 200 OK
-" +
-            "Content-Type: text/html; charset=utf-8
-" +
-            "Content-Length: ${bytes.size}
-" +
-            "Connection: close
-
-").toByteArray(StandardCharsets.US_ASCII)
+        val header = ("HTTP/1.1 200 OK\r\n" +
+            "Content-Type: text/html; charset=utf-8\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
         output.write(header)
         output.write(bytes)
     }
@@ -225,18 +213,12 @@ async function uploadFiles() {
             return
         }
         val encodedName = URLEncoder.encode(item.name, "UTF-8").replace("+", "%20")
-        val lengthHeader = if (item.sizeBytes > 0) "Content-Length: ${item.sizeBytes}
-" else ""
-        val header = ("HTTP/1.1 200 OK
-" +
-            "Content-Type: application/octet-stream
-" +
-            "Content-Disposition: attachment; filename*=UTF-8''$encodedName
-" +
+        val lengthHeader = if (item.sizeBytes > 0) "Content-Length: ${item.sizeBytes}\r\n" else ""
+        val header = ("HTTP/1.1 200 OK\r\n" +
+            "Content-Type: application/octet-stream\r\n" +
+            "Content-Disposition: attachment; filename*=UTF-8''$encodedName\r\n" +
             lengthHeader +
-            "Connection: close
-
-").toByteArray(StandardCharsets.US_ASCII)
+            "Connection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
         output.write(header)
 
         context.contentResolver.openInputStream(item.uri)?.use { stream ->
@@ -255,7 +237,7 @@ async function uploadFiles() {
         contentLength: Long,
         output: OutputStream
     ) {
-        val safeName = rawFileName.replace(Regex("[\\/:*?"<>|]"), "_")
+        val safeName = rawFileName.replace(Regex("[\\\\/:*?\"<>|]"), "_")
         val savedBytes = saveToDownloads(safeName, input, contentLength)
         if (savedBytes >= 0) {
             val item = ReceivedFileItem(
@@ -360,15 +342,10 @@ async function uploadFiles() {
 
     private fun sendTextResponse(output: OutputStream, code: Int, reason: String, body: String) {
         val bytes = body.toByteArray(StandardCharsets.UTF_8)
-        val header = ("HTTP/1.1 $code $reason
-" +
-            "Content-Type: text/plain; charset=utf-8
-" +
-            "Content-Length: ${bytes.size}
-" +
-            "Connection: close
-
-").toByteArray(StandardCharsets.US_ASCII)
+        val header = ("HTTP/1.1 $code $reason\r\n" +
+            "Content-Type: text/plain; charset=utf-8\r\n" +
+            "Content-Length: ${bytes.size}\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
         output.write(header)
         output.write(bytes)
     }
@@ -379,9 +356,8 @@ async function uploadFiles() {
         while (true) {
             val b = input.read()
             if (b == -1) return if (sb.isEmpty()) null else sb.toString()
-            if (b == '
-'.code) {
-                if (prev == ''.code && sb.isNotEmpty()) sb.deleteCharAt(sb.length - 1)
+            if (b == '\n'.code) {
+                if (prev == '\r'.code && sb.isNotEmpty()) sb.deleteCharAt(sb.length - 1)
                 return sb.toString()
             }
             sb.append(b.toChar())

@@ -1,0 +1,4 @@
+zeroconf==0.136.2
+qrcode==8.0
+pillow==11.0.0
+pyinstaller==6.11.1
