@@ -30,6 +30,31 @@ CHUNK_SIZE = 128 * 1024
 SERVICE_TYPE = "_landrop._tcp.local."
 DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads" / "LanDrop"
 PREFS_FILE = Path.home() / ".landrop_prefs.json"
+LOG_FILE = Path.home() / "landrop.log"
+
+
+def log_error(context: str):
+    """El .exe se compila con --windowed (sin consola): los errores se guardan en ~/landrop.log"""
+    try:
+        import traceback
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {context}\n{traceback.format_exc()}\n")
+    except Exception:
+        pass
+
+
+def bring_to_front(win):
+    """Muestra el diálogo por encima de otras ventanas para que no pase desapercibido."""
+    try:
+        win.attributes("-topmost", True)
+        win.lift()
+        win.focus_force()
+    except Exception:
+        pass
+    try:
+        win.grab_set()
+    except Exception:
+        pass
 
 
 def get_best_local_ip() -> str:
@@ -603,14 +628,24 @@ async function uploadFiles() {{
             self._send_text(403, "Transferencia no autorizada")
             return
 
-        target_dir = Path(target_dir)
-        target_dir.mkdir(parents=True, exist_ok=True)
         raw_name = self.headers.get("X-File-Name") or f"archivo_{int(time.time())}"
         decoded_name = urllib.parse.unquote_plus(raw_name)
-        safe_name = "".join("_" if c in '\\/:*?"<>|' else c for c in decoded_name)
-        part_dest = target_dir / f".{safe_name}.{uuid.uuid4().hex[:6]}.part"
+        safe_name = "".join("_" if (c in '\\/:*?"<>|' or ord(c) < 32) else c for c in decoded_name)
+        safe_name = safe_name.strip().rstrip(". ") or f"archivo_{int(time.time())}"
 
-        length = int(self.headers.get("Content-Length", "-1"))
+        try:
+            target_dir = Path(target_dir)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            length = int(self.headers.get("Content-Length", "-1"))
+        except Exception:
+            log_error(f"No se pudo preparar la carpeta de destino: {target_dir}")
+            try:
+                self._send_text(500, "No se pudo preparar la carpeta de destino")
+            except Exception:
+                pass
+            return
+
+        part_dest = target_dir / f".{safe_name}.{uuid.uuid4().hex[:6]}.part"
         total = 0
         last_pct = -1
         completed = False
@@ -629,7 +664,10 @@ async function uploadFiles() {{
                             pct = int((total / length) * 100)
                             if pct != last_pct:
                                 last_pct = pct
-                                self.on_progress_callback(f"Recibiendo: {safe_name}", pct)
+                                try:
+                                    self.on_progress_callback(f"Recibiendo: {safe_name}", pct)
+                                except Exception:
+                                    log_error("callback de progreso")
                     completed = (total == length)
                 else:
                     while True:
@@ -640,6 +678,7 @@ async function uploadFiles() {{
                         total += len(chunk)
                     completed = True
         except Exception:
+            log_error(f"Error recibiendo {safe_name}")
             completed = False
 
         if not completed:
@@ -660,7 +699,10 @@ async function uploadFiles() {{
 
         self.registry.add_received(dest.name, total, dest)
         if self.on_received_callback:
-            self.on_received_callback(dest.name, total)
+            try:
+                self.on_received_callback(dest.name, total)
+            except Exception:
+                log_error("callback de recepción")
         self._send_text(200, "OK")
 
     def _send_text(self, code, text):
@@ -1251,7 +1293,7 @@ class LanDropApp:
             dlg.title("Autorizar acceso a archivos")
             dlg.geometry("420x210")
             dlg.configure(bg="#171A22")
-            dlg.grab_set()
+            bring_to_front(dlg)
 
             tk.Label(dlg, text="¿Autorizar acceso a tus archivos?", fg="#F3F5F8", bg="#171A22", font=("Segoe UI", 12, "bold")).pack(
                 anchor="w", padx=18, pady=(16, 6)
@@ -1304,7 +1346,7 @@ class LanDropApp:
             dlg.title("Confirmar archivo entrante")
             dlg.geometry("420x290")
             dlg.configure(bg="#171A22")
-            dlg.grab_set()
+            bring_to_front(dlg)
 
             tk.Label(dlg, text="¿Aceptar archivo entrante?", fg="#F3F5F8", bg="#171A22", font=("Segoe UI", 12, "bold")).pack(
                 anchor="w", padx=18, pady=(16, 6)
@@ -1384,8 +1426,10 @@ class LanDropApp:
         LanDropHttpHandler.trust_store = self.trust_store
         LanDropHttpHandler.ask_approval_callback = self._ask_approval_sync
         LanDropHttpHandler.ask_browse_callback = self._ask_browse_sync
-        LanDropHttpHandler.on_received_callback = lambda n, s: self.ui_queue.put(("received", n, s))
-        LanDropHttpHandler.on_progress_callback = lambda lbl, pct: self.ui_queue.put(("progress", lbl, pct))
+        # IMPORTANTE: staticmethod. Una lambda asignada como atributo de clase se convierte en
+        # método ligado (recibe 'self' extra) y fallaba con TypeError al recibir archivos.
+        LanDropHttpHandler.on_received_callback = staticmethod(lambda n, s: self.ui_queue.put(("received", n, s)))
+        LanDropHttpHandler.on_progress_callback = staticmethod(lambda lbl, pct: self.ui_queue.put(("progress", lbl, pct)))
         self.httpd = ThreadedHTTPServer(("0.0.0.0", PORT), LanDropHttpHandler)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
