@@ -558,8 +558,11 @@ function uploadSingle(file, token, onProgress) {{
     xhr.upload.onprogress = (e) => {{
       if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
     }};
-    xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve() : reject();
-    xhr.onerror = () => reject();
+    xhr.onload = () => xhr.status >= 200 && xhr.status < 300
+      ? resolve()
+      : reject(new Error('HTTP ' + xhr.status + ' ' + (xhr.responseText || '')));
+    xhr.onerror = () => reject(new Error('Error de red en subida'));
+    xhr.ontimeout = () => reject(new Error('Tiempo de espera agotado'));
     xhr.send(file);
   }});
 }}
@@ -569,22 +572,32 @@ async function uploadFiles() {{
   if (!input.files.length) {{ status.textContent = 'Selecciona al menos un archivo.'; return; }}
   for (const f of input.files) {{
     status.textContent = 'Esperando confirmación en la PC para ' + f.name + '...';
-    const req = await fetch('/api/request', {{
-      method: 'POST',
-      headers: {{
-        'X-Device-Name': encodeURIComponent('Navegador Web'),
-        'X-File-Name': encodeURIComponent(f.name),
-        'X-File-Size': String(f.size)
-      }}
-    }});
-    if (!req.ok) {{ status.textContent = 'Rechazado en la PC.'; return; }}
-    const token = await req.text();
+    let req;
+    try {{
+      req = await fetch('/api/request', {{
+        method: 'POST',
+        headers: {{
+          'X-Device-Name': encodeURIComponent('Navegador Web'),
+          'X-File-Name': encodeURIComponent(f.name),
+          'X-File-Size': String(f.size)
+        }}
+      }});
+    }} catch (e) {{
+      status.textContent = 'Error conectando /api/request: ' + (e && e.message ? e.message : e);
+      return;
+    }}
+    if (!req.ok) {{
+      const msg = await req.text().catch(() => '');
+      status.textContent = 'Rechazado en la PC (HTTP ' + req.status + '): ' + msg;
+      return;
+    }}
+    const token = (await req.text()).trim();
     try {{
       await uploadSingle(f, token, (pct) => {{
         status.textContent = 'Enviando ' + f.name + ' (' + pct + '%)';
       }});
-    }} catch {{
-      status.textContent = 'Error enviando ' + f.name;
+    }} catch (e) {{
+      status.textContent = 'Error enviando ' + f.name + ': ' + (e && e.message ? e.message : e);
       return;
     }}
   }}
@@ -1716,11 +1729,12 @@ class LanDropApp:
                         if not (200 <= resp.status < 300):
                             raise RuntimeError(f"HTTP {resp.status}")
                         sent_ok = True
-                    except Exception:
+                    except Exception as e:
+                        log_error(f"Error enviando {item['name']}")
                         if self.cancel_transfer.is_set():
                             self.ui_queue.put(("status", "Envío cancelado", "#FF4757"))
                             return
-                        self.ui_queue.put(("status", f"Conexión perdida. Reconectando {item['name']}...", "#FBBF24"))
+                        self.ui_queue.put(("status", f"Reconectando {item['name']} ({type(e).__name__}: {e})...", "#FBBF24"))
                         self.cancel_transfer.wait(2.5)
 
             if not self.cancel_transfer.is_set():
