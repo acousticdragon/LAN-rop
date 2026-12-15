@@ -197,15 +197,17 @@ class MainActivity : ComponentActivity() {
                     browseLoading = true
                     browseError = null
                     lifecycleScope.launch(Dispatchers.IO) {
-                        var token = remoteBrowseTokens[key]
-                        if (token == null) {
+                        val existingToken = remoteBrowseTokens[key]
+                        val activeToken = if (existingToken != null) {
+                            existingToken
+                        } else {
                             withContext(Dispatchers.Main) {
                                 transferIsError = false
                                 transferStatus = "Esperando autorización en $label..."
                                 transferProgress = null
                             }
-                            token = httpServer.requestBrowseAccess(host, port)
-                            if (token == null) {
+                            val requested = httpServer.requestBrowseAccess(host, port)
+                            if (requested == null) {
                                 withContext(Dispatchers.Main) {
                                     browseLoading = false
                                     browseError = "Acceso rechazado o sin respuesta en $label"
@@ -215,11 +217,12 @@ class MainActivity : ComponentActivity() {
                                 return@launch
                             }
                             withContext(Dispatchers.Main) {
-                                remoteBrowseTokens[key] = token
+                                remoteBrowseTokens[key] = requested
                             }
+                            requested
                         }
 
-                        var listing = httpServer.fetchRemoteDirectory(host, port, token, path)
+                        var listing = httpServer.fetchRemoteDirectory(host, port, activeToken, path)
                         if (listing == null) {
                             // El otro dispositivo pudo haberse reiniciado: pedir permiso nuevamente
                             withContext(Dispatchers.Main) {
