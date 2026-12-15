@@ -123,13 +123,10 @@ fun LanDropScreen(
     onBrowseNavigatePath: (String) -> Unit,
     thumbnailCache: Map<String, ImageBitmap>,
     onRequestThumbnail: (String) -> Unit,
-    thumbnailCache: Map<String, ImageBitmap>,
-    onRequestThumbnail: (String) -> Unit,
     onToggleRemoteSelection: (String) -> Unit,
     onCopySelectedRemoteFiles: () -> Unit,
     onCloseRemoteBrowser: () -> Unit
 ) {
-    var previewEntry by remember { mutableStateOf<Pair<String, ImageBitmap>?>(null) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -361,10 +358,13 @@ private fun BrowseTabContent(
     onScanQr: () -> Unit,
     onBrowseConnectHost: (String, Int, String) -> Unit,
     onBrowseNavigatePath: (String) -> Unit,
+    thumbnailCache: Map<String, ImageBitmap>,
+    onRequestThumbnail: (String) -> Unit,
     onToggleRemoteSelection: (String) -> Unit,
     onCopySelectedRemoteFiles: () -> Unit,
     onCloseRemoteBrowser: () -> Unit
 ) {
+    var previewEntry by remember { mutableStateOf<Pair<String, ImageBitmap>?>(null) }
     Column(
         modifier = Modifier
             .fillMaxSize()
