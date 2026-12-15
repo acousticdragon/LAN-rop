@@ -26,10 +26,6 @@ data class ReceivedFileItem(
 
 object NetworkUtils {
 
-    /**
-     * Obtiene la mejor IPv4 local priorizando Ethernet (eth), Wi-Fi (wlan),
-     * Wi-Fi Direct (p2p) o Hotspot (ap/rndis).
-     */
     fun getBestLocalIpAddress(): String? {
         val candidates = mutableListOf<Pair<Int, String>>()
         runCatching {
@@ -83,7 +79,14 @@ object NetworkUtils {
                 val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
                 if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
-                if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
+                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+            }
+        }
+        if (size <= 0L) {
+            runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0) size = afd.length
+                }
             }
         }
         return name to size

@@ -4,6 +4,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,14 +19,21 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -37,7 +45,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.landrop.app.network.LanPeer
 import com.landrop.app.network.LocalHttpServer
+import com.landrop.app.network.PendingBrowseRequest
+import com.landrop.app.network.PendingTransferRequest
+import com.landrop.app.network.RemoteBrowseListing
+import com.landrop.app.network.RemoteFileEntry
+import com.landrop.app.network.SaveFolderOption
 import com.landrop.app.network.TransferProgressState
+import com.landrop.app.network.TrustPolicy
 import com.landrop.app.network.WifiDirectState
 import com.landrop.app.ui.theme.AccentBlue
 import com.landrop.app.ui.theme.BgDark
@@ -52,6 +66,7 @@ import com.landrop.app.util.SharedFileItem
 
 enum class DropTab(val label: String) {
     SEND("Enviar"),
+    BROWSE("Explorar"),
     SCREEN("Pantalla"),
     RECEIVE("Recibir / QR")
 }
@@ -72,7 +87,17 @@ fun LanDropScreen(
     isSharingScreen: Boolean,
     transferStatus: String?,
     transferProgress: Float?,
+    transferIsError: Boolean,
     receiveProgress: TransferProgressState?,
+    pendingRequest: PendingTransferRequest?,
+    pendingBrowseRequest: PendingBrowseRequest?,
+    activeBrowsePeersCount: Int,
+    hasAllFilesAccess: Boolean,
+    onRequestAllFilesAccess: () -> Unit,
+    onRespondToRequest: (String, Boolean, SaveFolderOption, TrustPolicy) -> Unit,
+    onRespondToBrowseRequest: (String, Boolean) -> Unit,
+    onRevokeBrowseSessions: () -> Unit,
+    onClearTrustedDevices: () -> Unit,
     onPickFiles: () -> Unit,
     onScanQr: () -> Unit,
     onSendToManualIp: () -> Unit,
@@ -81,7 +106,19 @@ fun LanDropScreen(
     onConnectWifiDirect: (android.net.wifi.p2p.WifiP2pDevice) -> Unit,
     onSendToWifiDirectOwner: (String) -> Unit,
     onToggleScreenShare: () -> Unit,
-    onWatchScreenHost: (String, Int) -> Unit
+    onWatchScreenHost: (String, Int) -> Unit,
+    browseTargetLabel: String?,
+    browseListing: RemoteBrowseListing?,
+    browseLoading: Boolean,
+    browseError: String?,
+    browseSaveFolder: SaveFolderOption,
+    selectedRemotePaths: Set<String>,
+    onBrowseSaveFolderChange: (SaveFolderOption) -> Unit,
+    onBrowseConnectHost: (String, Int, String) -> Unit,
+    onBrowseNavigatePath: (String) -> Unit,
+    onToggleRemoteSelection: (String) -> Unit,
+    onCopySelectedRemoteFiles: () -> Unit,
+    onCloseRemoteBrowser: () -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -115,6 +152,7 @@ fun LanDropScreen(
                     .clip(RoundedCornerShape(50))
                     .background(SurfaceDark)
                     .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(50))
+                    .horizontalScroll(rememberScrollState())
                     .padding(4.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -125,7 +163,7 @@ fun LanDropScreen(
                             .clip(RoundedCornerShape(50))
                             .background(if (selected) Color.White.copy(alpha = 0.12f) else Color.Transparent)
                             .clickable { onTabChange(tab) }
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                            .padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = tab.label,
@@ -137,12 +175,22 @@ fun LanDropScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
+
+            if (transferStatus != null) {
+                ProgressBanner(
+                    title = transferStatus,
+                    progress = transferProgress,
+                    isError = transferIsError
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
 
             if (receiveProgress != null) {
                 ProgressBanner(
                     title = receiveProgress.label,
-                    progress = receiveProgress.progress
+                    progress = receiveProgress.progress,
+                    isError = false
                 )
                 Spacer(modifier = Modifier.height(10.dp))
             }
@@ -154,8 +202,6 @@ fun LanDropScreen(
                     sharedFiles = sharedFiles,
                     lanPeers = lanPeers,
                     wifiDirectState = wifiDirectState,
-                    transferStatus = transferStatus,
-                    transferProgress = transferProgress,
                     onPickFiles = onPickFiles,
                     onScanQr = onScanQr,
                     onSendToManualIp = onSendToManualIp,
@@ -163,6 +209,27 @@ fun LanDropScreen(
                     onDiscoverWifiDirect = onDiscoverWifiDirect,
                     onConnectWifiDirect = onConnectWifiDirect,
                     onSendToWifiDirectOwner = onSendToWifiDirectOwner
+                )
+                DropTab.BROWSE -> BrowseTabContent(
+                    manualIp = manualIp,
+                    onManualIpChange = onManualIpChange,
+                    lanPeers = lanPeers,
+                    wifiDirectState = wifiDirectState,
+                    hasAllFilesAccess = hasAllFilesAccess,
+                    onRequestAllFilesAccess = onRequestAllFilesAccess,
+                    browseTargetLabel = browseTargetLabel,
+                    browseListing = browseListing,
+                    browseLoading = browseLoading,
+                    browseError = browseError,
+                    browseSaveFolder = browseSaveFolder,
+                    selectedRemotePaths = selectedRemotePaths,
+                    onBrowseSaveFolderChange = onBrowseSaveFolderChange,
+                    onScanQr = onScanQr,
+                    onBrowseConnectHost = onBrowseConnectHost,
+                    onBrowseNavigatePath = onBrowseNavigatePath,
+                    onToggleRemoteSelection = onToggleRemoteSelection,
+                    onCopySelectedRemoteFiles = onCopySelectedRemoteFiles,
+                    onCloseRemoteBrowser = onCloseRemoteBrowser
                 )
                 DropTab.SCREEN -> ScreenTabContent(
                     isTvDevice = isTvDevice,
@@ -179,11 +246,502 @@ fun LanDropScreen(
                 DropTab.RECEIVE -> ReceiveTabContent(
                     localIp = localIp,
                     receivedFiles = receivedFiles,
-                    sharedCount = sharedFiles.size
+                    sharedCount = sharedFiles.size,
+                    activeBrowsePeersCount = activeBrowsePeersCount,
+                    hasAllFilesAccess = hasAllFilesAccess,
+                    onRequestAllFilesAccess = onRequestAllFilesAccess,
+                    onRevokeBrowseSessions = onRevokeBrowseSessions,
+                    onClearTrustedDevices = onClearTrustedDevices
                 )
             }
         }
     }
+
+    if (pendingRequest != null) {
+        IncomingFileDialog(
+            request = pendingRequest,
+            onRespond = { accepted, folder, policy ->
+                onRespondToRequest(pendingRequest.requestId, accepted, folder, policy)
+            }
+        )
+    }
+
+    if (pendingBrowseRequest != null) {
+        IncomingBrowseDialog(
+            request = pendingBrowseRequest,
+            onRespond = { accepted ->
+                onRespondToBrowseRequest(pendingBrowseRequest.requestId, accepted)
+            }
+        )
+    }
+}
+
+@Composable
+private fun IncomingBrowseDialog(
+    request: PendingBrowseRequest,
+    onRespond: (Boolean) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = { onRespond(false) },
+        containerColor = SurfaceDark,
+        titleContentColor = TextPrimary,
+        textContentColor = TextMuted,
+        title = {
+            Text(
+                text = "¿Autorizar acceso a tus archivos?",
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Equipo: ${request.deviceName} (${request.senderIp})",
+                    color = AccentBlue,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Este equipo quiere explorar tus carpetas y elegir archivos para copiar.",
+                    color = TextPrimary,
+                    fontSize = 13.sp
+                )
+                Text(
+                    text = "La autorización queda activa solo durante esta sesión (si cierras y vuelves a abrir LanDrop, volverá a pedir permiso).",
+                    color = WarningAmber,
+                    fontSize = 12.sp
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { onRespond(false) }) {
+                Text("Rechazar", color = TextMuted)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onRespond(true) },
+                colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = BgDark)
+            ) {
+                Text("Autorizar sesión", fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+private fun BrowseTabContent(
+    manualIp: String,
+    onManualIpChange: (String) -> Unit,
+    lanPeers: List<LanPeer>,
+    wifiDirectState: WifiDirectState,
+    hasAllFilesAccess: Boolean,
+    onRequestAllFilesAccess: () -> Unit,
+    browseTargetLabel: String?,
+    browseListing: RemoteBrowseListing?,
+    browseLoading: Boolean,
+    browseError: String?,
+    browseSaveFolder: SaveFolderOption,
+    selectedRemotePaths: Set<String>,
+    onBrowseSaveFolderChange: (SaveFolderOption) -> Unit,
+    onScanQr: () -> Unit,
+    onBrowseConnectHost: (String, Int, String) -> Unit,
+    onBrowseNavigatePath: (String) -> Unit,
+    onToggleRemoteSelection: (String) -> Unit,
+    onCopySelectedRemoteFiles: () -> Unit,
+    onCloseRemoteBrowser: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        if (!hasAllFilesAccess) {
+            SectionCard(title = "Permiso para compartir tus archivos") {
+                Text(
+                    text = "Si quieres que otro dispositivo explore todas tus carpetas (Descargas, Documentos, etc.), habilita el acceso a archivos.",
+                    color = WarningAmber,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = onRequestAllFilesAccess,
+                    colors = ButtonDefaults.buttonColors(containerColor = WarningAmber, contentColor = BgDark),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Permitir explorar mis archivos", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                }
+            }
+        }
+
+        if (browseListing == null) {
+            SectionCard(title = "Explorar archivos de otro dispositivo") {
+                Text(
+                    text = "El otro equipo deberá aceptar tu solicitud de acceso (una vez por sesión).",
+                    color = TextMuted,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = manualIp,
+                    onValueChange = onManualIpChange,
+                    singleLine = true,
+                    placeholder = { Text("IP del equipo (ej: 192.168.1.50)", color = TextMuted, fontSize = 13.sp) },
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedBorderColor = AccentBlue,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.15f)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = onScanQr,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White.copy(alpha = 0.12f),
+                            contentColor = TextPrimary
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Escanear QR", fontWeight = FontWeight.SemiBold)
+                    }
+                    Button(
+                        onClick = {
+                            val cleaned = manualIp.trim().removePrefix("http://").removePrefix("https://").substringBefore("/")
+                            if (cleaned.isNotBlank()) {
+                                val parts = cleaned.split(":")
+                                val h = parts[0].trim()
+                                val p = parts.getOrNull(1)?.toIntOrNull() ?: LocalHttpServer.PORT
+                                onBrowseConnectHost(h, p, h)
+                            }
+                        },
+                        enabled = manualIp.isNotBlank() && !browseLoading,
+                        colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = BgDark),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(if (browseLoading) "Conectando..." else "Explorar →", fontWeight = FontWeight.Bold)
+                    }
+                }
+
+                if (browseError != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(text = browseError, color = Color(0xFFFF4757), fontSize = 12.sp)
+                }
+
+                if (lanPeers.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    lanPeers.forEach { peer ->
+                        PeerRow(
+                            name = peer.serviceName,
+                            subtitle = "${peer.host}:${peer.port}",
+                            actionLabel = "Explorar",
+                            enabled = !browseLoading,
+                            buttonColor = AccentBlue,
+                            onClick = { onBrowseConnectHost(peer.host, peer.port, peer.serviceName) }
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+
+                if (wifiDirectState.connectedGroupOwnerIp != null && !wifiDirectState.isGroupOwner) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    PeerRow(
+                        name = "Equipo conectado (Wi-Fi Direct)",
+                        subtitle = wifiDirectState.connectedGroupOwnerIp,
+                        actionLabel = "Explorar",
+                        enabled = !browseLoading,
+                        buttonColor = AccentBlue,
+                        onClick = { onBrowseConnectHost(wifiDirectState.connectedGroupOwnerIp, LocalHttpServer.PORT, "Wi-Fi Direct") }
+                    )
+                }
+            }
+        } else {
+            SectionCard(title = "Explorando: ${browseTargetLabel ?: "Equipo remoto"}") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = browseListing.currentPath,
+                        color = AccentBlue,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onCloseRemoteBrowser) {
+                        Text("Desconectar", color = Color(0xFFFF4757), fontSize = 12.sp)
+                    }
+                }
+
+                if (browseListing.roots.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        browseListing.roots.forEach { root ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.White.copy(alpha = 0.08f))
+                                    .clickable { onBrowseNavigatePath(root.path) }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(text = root.name, color = TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (browseListing.parentPath != null) {
+                        Button(
+                            onClick = { onBrowseNavigatePath(browseListing.parentPath) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = 0.1f), contentColor = TextPrimary),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("⬆ Subir", fontSize = 12.sp)
+                        }
+                    }
+                    if (selectedRemotePaths.isNotEmpty()) {
+                        Button(
+                            onClick = onCopySelectedRemoteFiles,
+                            colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = BgDark),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Copiar (${selectedRemotePaths.size})", fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(text = "Guardar copias en:", color = TextMuted, fontSize = 11.sp)
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    SaveFolderOption.entries.forEach { folder ->
+                        val active = folder == browseSaveFolder
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) AccentBlue.copy(alpha = 0.2f) else BgDark)
+                                .border(
+                                    1.dp,
+                                    if (active) AccentBlue else Color.White.copy(alpha = 0.1f),
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable { onBrowseSaveFolderChange(folder) }
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = folder.label,
+                                color = if (active) AccentBlue else TextMuted,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                if (browseListing.entries.isEmpty()) {
+                    Text(text = "Carpeta vacía.", color = TextMuted, fontSize = 12.sp)
+                } else {
+                    browseListing.entries.forEach { entry ->
+                        RemoteEntryRow(
+                            entry = entry,
+                            selected = selectedRemotePaths.contains(entry.path),
+                            onOpenDir = { onBrowseNavigatePath(entry.path) },
+                            onToggleSelect = { onToggleRemoteSelection(entry.path) }
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RemoteEntryRow(
+    entry: RemoteFileEntry,
+    selected: Boolean,
+    onOpenDir: () -> Unit,
+    onToggleSelect: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) AccentBlue.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.04f))
+            .clickable { if (entry.isDir) onOpenDir() else onToggleSelect() }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (!entry.isDir) {
+            Checkbox(
+                checked = selected,
+                onCheckedChange = { onToggleSelect() },
+                colors = CheckboxDefaults.colors(checkedColor = SuccessGreen)
+            )
+        } else {
+            Text(text = "📁", fontSize = 16.sp, modifier = Modifier.padding(horizontal = 10.dp))
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = entry.name,
+                color = TextPrimary,
+                fontSize = 13.sp,
+                fontWeight = if (entry.isDir) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = if (entry.isDir) "Carpeta" else NetworkUtils.formatBytes(entry.sizeBytes),
+                color = TextMuted,
+                fontSize = 11.sp
+            )
+        }
+        if (entry.isDir) {
+            Text(text = "Abrir →", color = AccentBlue, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
+@Composable
+private fun IncomingFileDialog(
+    request: PendingTransferRequest,
+    onRespond: (Boolean, SaveFolderOption, TrustPolicy) -> Unit
+) {
+    var selectedFolder by remember(request.requestId) { mutableStateOf(SaveFolderOption.DOWNLOADS) }
+    var trustAlways by remember(request.requestId) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { onRespond(false, selectedFolder, TrustPolicy.ASK) },
+        containerColor = SurfaceDark,
+        titleContentColor = TextPrimary,
+        textContentColor = TextMuted,
+        title = {
+            Text(
+                text = "¿Aceptar archivo entrante?",
+                fontWeight = FontWeight.Bold,
+                fontSize = 18.sp
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "De: ${request.deviceName} (${request.senderIp})",
+                    color = AccentBlue,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "${request.fileName} · ${NetworkUtils.formatBytes(request.fileSizeBytes)}",
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium
+                )
+
+                Text(
+                    text = "Guardar en carpeta:",
+                    color = TextMuted,
+                    fontSize = 12.sp
+                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    SaveFolderOption.entries.forEach { folder ->
+                        val active = folder == selectedFolder
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) AccentBlue.copy(alpha = 0.2f) else BgDark)
+                                .border(
+                                    1.dp,
+                                    if (active) AccentBlue else Color.White.copy(alpha = 0.1f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { selectedFolder = folder }
+                                .padding(vertical = 8.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = folder.label,
+                                color = if (active) AccentBlue else TextMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { trustAlways = !trustAlways }
+                ) {
+                    Checkbox(
+                        checked = trustAlways,
+                        onCheckedChange = { trustAlways = it },
+                        colors = CheckboxDefaults.colors(checkedColor = SuccessGreen)
+                    )
+                    Text(
+                        text = "Confiar siempre en este dispositivo (no volver a preguntar)",
+                        color = TextPrimary,
+                        fontSize = 12.sp
+                    )
+                }
+
+                TextButton(
+                    onClick = { onRespond(false, selectedFolder, TrustPolicy.BLOCKED) },
+                    modifier = Modifier.align(Alignment.Start)
+                ) {
+                    Text("Bloquear este dispositivo", color = Color(0xFFFF4757), fontSize = 12.sp)
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { onRespond(false, selectedFolder, TrustPolicy.ASK) }) {
+                Text("Rechazar", color = TextMuted)
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val policy = if (trustAlways) TrustPolicy.TRUSTED else TrustPolicy.ASK
+                    onRespond(true, selectedFolder, policy)
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = BgDark)
+            ) {
+                Text("Aceptar", fontWeight = FontWeight.Bold)
+            }
+        }
+    )
 }
 
 @Composable
@@ -292,6 +850,7 @@ private fun ScreenTabContent(
                         subtitle = "${peer.host}:${peer.port}",
                         actionLabel = "Ver",
                         enabled = true,
+                        buttonColor = AccentBlue,
                         onClick = { onWatchScreenHost(peer.host, peer.port) }
                     )
                     Spacer(modifier = Modifier.height(6.dp))
@@ -305,6 +864,7 @@ private fun ScreenTabContent(
                     subtitle = wifiDirectState.connectedGroupOwnerIp,
                     actionLabel = "Ver",
                     enabled = true,
+                    buttonColor = AccentBlue,
                     onClick = { onWatchScreenHost(wifiDirectState.connectedGroupOwnerIp, LocalHttpServer.PORT) }
                 )
             }
@@ -315,14 +875,18 @@ private fun ScreenTabContent(
 @Composable
 private fun ProgressBanner(
     title: String,
-    progress: Float?
+    progress: Float?,
+    isError: Boolean
 ) {
+    val borderColor = if (isError) Color(0xFFFF4757) else AccentBlue
+    val textColor = if (isError) Color(0xFFFF4757) else SuccessGreen
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(SurfaceDark)
-            .border(1.dp, AccentBlue.copy(alpha = 0.4f), RoundedCornerShape(14.dp))
+            .border(1.dp, borderColor.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
             .padding(14.dp)
     ) {
         Row(
@@ -332,37 +896,45 @@ private fun ProgressBanner(
         ) {
             Text(
                 text = title,
-                color = SuccessGreen,
+                color = textColor,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
+                maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            if (progress != null) {
+            if (progress != null && !isError) {
                 Text(
                     text = "${(progress * 100).toInt()}%",
                     color = AccentBlue,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(start = 8.dp)
+                    modifier = Modifier.padding(start = 10.dp)
                 )
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
-        if (progress != null) {
-            LinearProgressIndicator(
-                progress = { progress },
-                color = AccentBlue,
-                trackColor = BgDark,
-                modifier = Modifier.fillMaxWidth()
-            )
-        } else {
-            LinearProgressIndicator(
-                color = AccentBlue,
-                trackColor = BgDark,
-                modifier = Modifier.fillMaxWidth()
-            )
+        if (!isError) {
+            Spacer(modifier = Modifier.height(8.dp))
+            if (progress != null) {
+                LinearProgressIndicator(
+                    progress = { progress },
+                    color = if (progress >= 1f) SuccessGreen else AccentBlue,
+                    trackColor = BgDark,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                )
+            } else {
+                LinearProgressIndicator(
+                    color = AccentBlue,
+                    trackColor = BgDark,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                )
+            }
         }
     }
 }
@@ -374,8 +946,6 @@ private fun SendTabContent(
     sharedFiles: List<SharedFileItem>,
     lanPeers: List<LanPeer>,
     wifiDirectState: WifiDirectState,
-    transferStatus: String?,
-    transferProgress: Float?,
     onPickFiles: () -> Unit,
     onScanQr: () -> Unit,
     onSendToManualIp: () -> Unit,
@@ -390,7 +960,7 @@ private fun SendTabContent(
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        SectionCard(title = "1. Archivos a enviar") {
+        SectionCard(title = "Paso 1 · Elige qué archivos enviar") {
             Button(
                 onClick = onPickFiles,
                 colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = BgDark),
@@ -398,7 +968,7 @@ private fun SendTabContent(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = if (sharedFiles.isEmpty()) "Elegir archivos" else "Cambiar archivos (${sharedFiles.size})",
+                    text = if (sharedFiles.isEmpty()) "Elegir archivos" else "Cambiar archivos (${sharedFiles.size} seleccionados)",
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -412,7 +982,7 @@ private fun SendTabContent(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = file.name,
+                            text = "• ${file.name}",
                             color = TextPrimary,
                             fontSize = 13.sp,
                             maxLines = 1,
@@ -430,19 +1000,12 @@ private fun SendTabContent(
             }
         }
 
-        if (transferStatus != null) {
-            ProgressBanner(
-                title = transferStatus,
-                progress = transferProgress
-            )
-        }
-
-        SectionCard(title = "2. Escanear QR o escribir IP") {
+        SectionCard(title = "Paso 2 · Enviar a PC o celular por IP / QR") {
             OutlinedTextField(
                 value = manualIp,
                 onValueChange = onManualIpChange,
                 singleLine = true,
-                placeholder = { Text("Ej: 192.168.1.50", color = TextMuted, fontSize = 13.sp) },
+                placeholder = { Text("IP del destino (ej: 192.168.1.50)", color = TextMuted, fontSize = 13.sp) },
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = TextPrimary,
                     unfocusedTextColor = TextPrimary,
@@ -470,36 +1033,37 @@ private fun SendTabContent(
                 Button(
                     onClick = onSendToManualIp,
                     enabled = sharedFiles.isNotEmpty() && manualIp.isNotBlank(),
-                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = BgDark),
+                    colors = ButtonDefaults.buttonColors(containerColor = SuccessGreen, contentColor = BgDark),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Text("Enviar a IP", fontWeight = FontWeight.Bold)
+                    Text("Enviar ahora →", fontWeight = FontWeight.Bold)
                 }
             }
-        }
 
-        SectionCard(title = "3. Detectados en Wi-Fi / Ethernet") {
-            if (lanPeers.isEmpty()) {
+            if (lanPeers.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = "Buscando otros equipos LanDrop... Si no aparecen, usa el QR o escribe la IP arriba.",
+                    text = "Equipos detectados en tu red:",
                     color = TextMuted,
-                    fontSize = 12.sp
+                    fontSize = 11.sp
                 )
-            } else {
+                Spacer(modifier = Modifier.height(6.dp))
                 lanPeers.forEach { peer ->
                     PeerRow(
                         name = peer.serviceName,
                         subtitle = "${peer.host}:${peer.port}",
-                        actionLabel = "Enviar",
+                        actionLabel = "Enviar →",
                         enabled = sharedFiles.isNotEmpty(),
+                        buttonColor = SuccessGreen,
                         onClick = { onSendToLanPeer(peer) }
                     )
+                    Spacer(modifier = Modifier.height(6.dp))
                 }
             }
         }
 
-        SectionCard(title = "4. Sin router Wi-Fi (Wi-Fi Direct)") {
+        SectionCard(title = "Modo sin Wi-Fi (Wi-Fi Direct entre Androids)") {
             Text(
                 text = wifiDirectState.statusMessage,
                 color = TextMuted,
@@ -515,16 +1079,17 @@ private fun SendTabContent(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Buscar Android cercano (P2P)", fontWeight = FontWeight.SemiBold)
+                Text("1. Buscar celulares para emparejar", fontWeight = FontWeight.SemiBold)
             }
 
             if (wifiDirectState.connectedGroupOwnerIp != null && !wifiDirectState.isGroupOwner) {
                 Spacer(modifier = Modifier.height(10.dp))
                 PeerRow(
-                    name = "Dispositivo conectado (P2P)",
+                    name = "Celular emparejado listo",
                     subtitle = wifiDirectState.connectedGroupOwnerIp,
-                    actionLabel = "Enviar",
+                    actionLabel = "2. Enviar →",
                     enabled = sharedFiles.isNotEmpty(),
+                    buttonColor = SuccessGreen,
                     onClick = { onSendToWifiDirectOwner(wifiDirectState.connectedGroupOwnerIp) }
                 )
             }
@@ -534,8 +1099,9 @@ private fun SendTabContent(
                 PeerRow(
                     name = device.deviceName.ifBlank { "Android cercano" },
                     subtitle = device.deviceAddress,
-                    actionLabel = "Conectar",
+                    actionLabel = "Emparejar",
                     enabled = true,
+                    buttonColor = AccentBlue,
                     onClick = { onConnectWifiDirect(device) }
                 )
             }
@@ -547,7 +1113,12 @@ private fun SendTabContent(
 private fun ReceiveTabContent(
     localIp: String?,
     receivedFiles: List<ReceivedFileItem>,
-    sharedCount: Int
+    sharedCount: Int,
+    activeBrowsePeersCount: Int,
+    hasAllFilesAccess: Boolean,
+    onRequestAllFilesAccess: () -> Unit,
+    onRevokeBrowseSessions: () -> Unit,
+    onClearTrustedDevices: () -> Unit
 ) {
     val url = localIp?.let { "http://$it:${LocalHttpServer.PORT}" }
     val qrBitmap = remember(url) { url?.let { NetworkUtils.generateQrBitmap(it, 480) } }
@@ -605,7 +1176,55 @@ private fun ReceiveTabContent(
             }
         }
 
-        SectionCard(title = "Recibidos (Carpeta Descargas/LanDrop)") {
+        SectionCard(title = "Seguridad y dispositivos") {
+            Text(
+                text = "Los dispositivos desconocidos siempre piden confirmación antes de recibir un archivo. La exploración de carpetas pide permiso una vez por sesión.",
+                color = TextMuted,
+                fontSize = 12.sp
+            )
+            if (activeBrowsePeersCount > 0) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = onRevokeBrowseSessions,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = Color(0xFFFF4757).copy(alpha = 0.2f),
+                        contentColor = Color(0xFFFF4757)
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Revocar acceso de exploración activo ($activeBrowsePeersCount)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            if (!hasAllFilesAccess) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Button(
+                    onClick = onRequestAllFilesAccess,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = WarningAmber.copy(alpha = 0.18f),
+                        contentColor = WarningAmber
+                    ),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Habilitar acceso a carpetas del teléfono", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = onClearTrustedDevices,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color.White.copy(alpha = 0.08f),
+                    contentColor = TextPrimary
+                ),
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Restablecer dispositivos confiables / bloqueados", fontSize = 12.sp)
+            }
+        }
+
+        SectionCard(title = "Recibidos") {
             if (receivedFiles.isEmpty()) {
                 Text(
                     text = "Todavía no recibiste archivos en esta sesión.",
@@ -673,6 +1292,7 @@ private fun PeerRow(
     subtitle: String,
     actionLabel: String,
     enabled: Boolean,
+    buttonColor: Color,
     onClick: () -> Unit
 ) {
     Row(
@@ -691,7 +1311,7 @@ private fun PeerRow(
         Button(
             onClick = onClick,
             enabled = enabled,
-            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = BgDark),
+            colors = ButtonDefaults.buttonColors(containerColor = buttonColor, contentColor = BgDark),
             shape = RoundedCornerShape(50)
         ) {
             Text(text = actionLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold)

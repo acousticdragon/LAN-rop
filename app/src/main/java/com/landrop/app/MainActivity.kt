@@ -7,8 +7,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -17,14 +20,18 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.landrop.app.network.DeviceTrustManager
 import com.landrop.app.network.LanDiscoveryManager
 import com.landrop.app.network.LocalHttpServer
+import com.landrop.app.network.RemoteBrowseListing
+import com.landrop.app.network.SaveFolderOption
 import com.landrop.app.network.WifiDirectManager
 import com.landrop.app.screen.ScreenCaptureService
 import com.landrop.app.ui.DropTab
@@ -42,9 +49,18 @@ import java.util.UUID
 
 class MainActivity : ComponentActivity() {
 
-    private val httpServer by lazy { LocalHttpServer(applicationContext, lifecycleScope) }
+    private val trustManager by lazy { DeviceTrustManager(applicationContext) }
+    private val httpServer by lazy { LocalHttpServer(applicationContext, lifecycleScope, trustManager) }
     private val nsdManager by lazy { LanDiscoveryManager(applicationContext) }
     private val wifiDirectManager by lazy { WifiDirectManager(applicationContext) }
+
+    private fun checkAllFilesAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,10 +79,24 @@ class MainActivity : ComponentActivity() {
                 var connectionLabel by remember { mutableStateOf(NetworkUtils.getConnectionLabel()) }
                 var transferStatus by remember { mutableStateOf<String?>(null) }
                 var transferProgress by remember { mutableStateOf<Float?>(null) }
+                var transferIsError by remember { mutableStateOf(false) }
+                var hasAllFilesAccess by remember { mutableStateOf(checkAllFilesAccess()) }
+
+                // Estado del explorador remoto (token en memoria por sesión)
+                val remoteBrowseTokens = remember { mutableStateMapOf<String, String>() }
+                var browseTarget by remember { mutableStateOf<Triple<String, Int, String>?>(null) }
+                var browseListing by remember { mutableStateOf<RemoteBrowseListing?>(null) }
+                var browseLoading by remember { mutableStateOf(false) }
+                var browseError by remember { mutableStateOf<String?>(null) }
+                var browseSaveFolder by remember { mutableStateOf(SaveFolderOption.DOWNLOADS) }
+                var selectedRemotePaths by remember { mutableStateOf<Set<String>>(emptySet()) }
 
                 val sharedFiles by httpServer.sharedFiles.collectAsStateWithLifecycle()
                 val receivedFiles by httpServer.receivedFiles.collectAsStateWithLifecycle()
                 val receiveProgress by httpServer.receiveProgress.collectAsStateWithLifecycle()
+                val pendingRequest by httpServer.pendingRequest.collectAsStateWithLifecycle()
+                val pendingBrowseRequest by httpServer.pendingBrowseRequest.collectAsStateWithLifecycle()
+                val activeBrowsePeersCount by httpServer.activeBrowsePeersCount.collectAsStateWithLifecycle()
                 val lanPeers by nsdManager.peers.collectAsStateWithLifecycle()
                 val wifiDirectState by wifiDirectManager.state.collectAsStateWithLifecycle()
                 val isSharingScreen by ScreenCaptureService.isSharing.collectAsStateWithLifecycle()
@@ -85,6 +115,9 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                         httpServer.setSharedFiles(items)
+                        transferStatus = null
+                        transferProgress = null
+                        transferIsError = false
                     }
                 }
 
@@ -98,6 +131,12 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.RequestPermission()
                 ) { granted ->
                     if (granted) showQrScanner = true
+                }
+
+                val readStoragePermLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) {
+                    hasAllFilesAccess = checkAllFilesAccess()
                 }
 
                 val screenCaptureLauncher = rememberLauncherForActivityResult(
@@ -119,6 +158,7 @@ class MainActivity : ComponentActivity() {
                     while (true) {
                         localIp = NetworkUtils.getBestLocalIpAddress()
                         connectionLabel = NetworkUtils.getConnectionLabel()
+                        hasAllFilesAccess = checkAllFilesAccess()
                         delay(2500)
                     }
                 }
@@ -143,23 +183,153 @@ class MainActivity : ComponentActivity() {
                     return if (host.isNotBlank()) host to port else null
                 }
 
-                fun sendFilesToHost(host: String, port: Int, label: String) {
-                    if (sharedFiles.isEmpty()) return
+                fun connectAndBrowse(host: String, port: Int, label: String, path: String? = null) {
+                    val key = "$host:$port"
+                    browseLoading = true
+                    browseError = null
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        var token = remoteBrowseTokens[key]
+                        if (token == null) {
+                            withContext(Dispatchers.Main) {
+                                transferIsError = false
+                                transferStatus = "Esperando autorización en $label..."
+                                transferProgress = null
+                            }
+                            token = httpServer.requestBrowseAccess(host, port)
+                            if (token == null) {
+                                withContext(Dispatchers.Main) {
+                                    browseLoading = false
+                                    browseError = "Acceso rechazado o sin respuesta en $label"
+                                    transferIsError = true
+                                    transferStatus = "Acceso rechazado por $label"
+                                }
+                                return@launch
+                            }
+                            withContext(Dispatchers.Main) {
+                                remoteBrowseTokens[key] = token
+                            }
+                        }
+
+                        var listing = httpServer.fetchRemoteDirectory(host, port, token, path)
+                        if (listing == null) {
+                            // El otro dispositivo pudo haberse reiniciado: pedir permiso nuevamente
+                            withContext(Dispatchers.Main) {
+                                remoteBrowseTokens.remove(key)
+                                transferIsError = false
+                                transferStatus = "Sesión expirada. Solicitando permiso en $label..."
+                                transferProgress = null
+                            }
+                            val freshToken = httpServer.requestBrowseAccess(host, port)
+                            if (freshToken != null) {
+                                withContext(Dispatchers.Main) {
+                                    remoteBrowseTokens[key] = freshToken
+                                }
+                                listing = httpServer.fetchRemoteDirectory(host, port, freshToken, path)
+                            }
+                        }
+
+                        withContext(Dispatchers.Main) {
+                            browseLoading = false
+                            if (listing != null) {
+                                browseTarget = Triple(host, port, label)
+                                browseListing = listing
+                                selectedRemotePaths = emptySet()
+                                transferStatus = null
+                                transferProgress = null
+                            } else {
+                                browseError = "No se pudo listar carpetas de $label"
+                                transferIsError = true
+                                transferStatus = "No se pudo acceder a los archivos de $label"
+                            }
+                        }
+                    }
+                }
+
+                fun copySelectedRemoteFiles() {
+                    val target = browseTarget ?: return
+                    val listing = browseListing ?: return
+                    val token = remoteBrowseTokens["${target.first}:${target.second}"] ?: return
+                    val toCopy = listing.entries.filter { !it.isDir && selectedRemotePaths.contains(it.path) }
+                    if (toCopy.isEmpty()) return
+
                     lifecycleScope.launch(Dispatchers.IO) {
                         var allOk = true
-                        for ((idx, file) in sharedFiles.withIndex()) {
+                        for ((idx, entry) in toCopy.withIndex()) {
                             withContext(Dispatchers.Main) {
-                                transferStatus = "Enviando (${idx + 1}/${sharedFiles.size}): ${file.name}"
+                                transferIsError = false
+                                transferStatus = "Copiando (${idx + 1}/${toCopy.size}): ${entry.name}"
                                 transferProgress = 0f
                             }
-                            val ok = httpServer.sendFileToPeer(host, port, file) { p ->
-                                transferProgress = p
+                            val ok = httpServer.downloadRemoteFile(
+                                host = target.first,
+                                port = target.second,
+                                token = token,
+                                remotePath = entry.path,
+                                fileName = entry.name,
+                                fileSize = entry.sizeBytes,
+                                folder = browseSaveFolder
+                            ) { p ->
+                                lifecycleScope.launch(Dispatchers.Main) {
+                                    transferProgress = p
+                                }
                             }
                             if (!ok) allOk = false
                         }
                         withContext(Dispatchers.Main) {
-                            transferProgress = if (allOk) 1f else null
-                            transferStatus = if (allOk) "✓ Completado (100%) hacia $label" else "Error al enviar a $label"
+                            selectedRemotePaths = emptySet()
+                            if (allOk) {
+                                transferIsError = false
+                                transferProgress = 1f
+                                transferStatus = "✓ ${toCopy.size} archivo(s) copiados a ${browseSaveFolder.label}"
+                            } else {
+                                transferIsError = true
+                                transferProgress = null
+                                transferStatus = "Algunos archivos no se pudieron copiar"
+                            }
+                        }
+                    }
+                }
+
+                fun sendFilesToHost(host: String, port: Int, label: String) {
+                    if (sharedFiles.isEmpty()) return
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        var allOk = true
+                        var rejected = false
+                        for ((idx, file) in sharedFiles.withIndex()) {
+                            val exactSize = httpServer.resolveExactSize(file)
+                            withContext(Dispatchers.Main) {
+                                transferIsError = false
+                                transferStatus = "Esperando confirmación en $label (${file.name})..."
+                                transferProgress = null
+                            }
+                            val token = httpServer.requestApprovalFromPeer(host, port, file, exactSize)
+                            if (token == null) {
+                                rejected = true
+                                allOk = false
+                                break
+                            }
+                            withContext(Dispatchers.Main) {
+                                transferIsError = false
+                                transferStatus = "Enviando (${idx + 1}/${sharedFiles.size}): ${file.name}"
+                                transferProgress = 0f
+                            }
+                            val ok = httpServer.sendFileToPeer(host, port, file, exactSize, token) { p ->
+                                lifecycleScope.launch(Dispatchers.Main) {
+                                    transferProgress = p
+                                }
+                            }
+                            if (!ok) allOk = false
+                        }
+                        withContext(Dispatchers.Main) {
+                            if (allOk) {
+                                transferIsError = false
+                                transferProgress = 1f
+                                transferStatus = "✓ Enviado (100%) a $label"
+                            } else {
+                                transferIsError = true
+                                transferProgress = null
+                                transferStatus = if (rejected) "Envío rechazado por $label" else "No se pudo completar el envío a $label"
+                            }
                         }
                     }
                 }
@@ -180,9 +350,12 @@ class MainActivity : ComponentActivity() {
                                 manualIp = if (parsed.second == LocalHttpServer.PORT) parsed.first else "${parsed.first}:${parsed.second}"
                                 if (activeTab == DropTab.SCREEN) {
                                     viewingScreenTarget = parsed
+                                } else if (activeTab == DropTab.BROWSE) {
+                                    connectAndBrowse(parsed.first, parsed.second, parsed.first)
                                 } else if (sharedFiles.isNotEmpty()) {
                                     sendFilesToHost(parsed.first, parsed.second, parsed.first)
                                 } else {
+                                    transferIsError = false
                                     transferStatus = "IP cargada desde QR: $manualIp"
                                     transferProgress = null
                                 }
@@ -206,7 +379,40 @@ class MainActivity : ComponentActivity() {
                         isSharingScreen = isSharingScreen,
                         transferStatus = transferStatus,
                         transferProgress = transferProgress,
+                        transferIsError = transferIsError,
                         receiveProgress = receiveProgress,
+                        pendingRequest = pendingRequest,
+                        pendingBrowseRequest = pendingBrowseRequest,
+                        activeBrowsePeersCount = activeBrowsePeersCount,
+                        hasAllFilesAccess = hasAllFilesAccess,
+                        onRequestAllFilesAccess = {
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                val intent = Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                                startActivity(intent)
+                            } else {
+                                readStoragePermLauncher.launch(Manifest.permission.READ_EXTERNAL_STORAGE)
+                            }
+                        },
+                        onRespondToRequest = { reqId, accepted, folder, policy ->
+                            httpServer.respondToPendingRequest(reqId, accepted, folder, policy)
+                        },
+                        onRespondToBrowseRequest = { reqId, accepted ->
+                            httpServer.respondToPendingBrowseRequest(reqId, accepted)
+                        },
+                        onRevokeBrowseSessions = {
+                            httpServer.revokeAllBrowseSessions()
+                            transferIsError = false
+                            transferStatus = "Acceso de exploración revocado"
+                            transferProgress = null
+                        },
+                        onClearTrustedDevices = {
+                            trustManager.clearAllPolicies()
+                            transferIsError = false
+                            transferStatus = "Lista de dispositivos confiables restablecida"
+                            transferProgress = null
+                        },
                         onPickFiles = { filePicker.launch(arrayOf("*/*")) },
                         onScanQr = {
                             val hasCam = ContextCompat.checkSelfPermission(
@@ -252,6 +458,34 @@ class MainActivity : ComponentActivity() {
                         },
                         onWatchScreenHost = { host, port ->
                             viewingScreenTarget = host to port
+                        },
+                        browseTargetLabel = browseTarget?.third,
+                        browseListing = browseListing,
+                        browseLoading = browseLoading,
+                        browseError = browseError,
+                        browseSaveFolder = browseSaveFolder,
+                        selectedRemotePaths = selectedRemotePaths,
+                        onBrowseSaveFolderChange = { browseSaveFolder = it },
+                        onBrowseConnectHost = { host, port, label ->
+                            connectAndBrowse(host, port, label)
+                        },
+                        onBrowseNavigatePath = { newPath ->
+                            val t = browseTarget ?: return@LanDropScreen
+                            connectAndBrowse(t.first, t.second, t.third, newPath)
+                        },
+                        onToggleRemoteSelection = { path ->
+                            selectedRemotePaths = if (selectedRemotePaths.contains(path)) {
+                                selectedRemotePaths - path
+                            } else {
+                                selectedRemotePaths + path
+                            }
+                        },
+                        onCopySelectedRemoteFiles = { copySelectedRemoteFiles() },
+                        onCloseRemoteBrowser = {
+                            browseTarget = null
+                            browseListing = null
+                            selectedRemotePaths = emptySet()
+                            browseError = null
                         }
                     )
                 }

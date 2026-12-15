@@ -2,8 +2,10 @@ import html
 import http.client
 import http.server
 import io
+import json
 import os
 import queue
+import string
 import socket
 import socketserver
 import threading
@@ -23,7 +25,8 @@ from zeroconf import ServiceBrowser, ServiceInfo, ServiceListener, Zeroconf
 PORT = 8080
 CHUNK_SIZE = 128 * 1024
 SERVICE_TYPE = "_landrop._tcp.local."
-DOWNLOAD_DIR = Path.home() / "Downloads" / "LanDrop"
+DEFAULT_DOWNLOAD_DIR = Path.home() / "Downloads" / "LanDrop"
+PREFS_FILE = Path.home() / ".landrop_prefs.json"
 
 
 def get_best_local_ip() -> str:
@@ -52,12 +55,70 @@ def format_bytes(size: int) -> str:
     return f"{mb / 1024.0:.2f} GB"
 
 
+class TrustStore:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.policies = {}  # key -> "TRUSTED" | "BLOCKED"
+        self.folders = {}   # key -> str path
+        self._load()
+
+    def _load(self):
+        if PREFS_FILE.exists():
+            try:
+                data = json.loads(PREFS_FILE.read_text(encoding="utf-8"))
+                self.policies = data.get("policies", {})
+                self.folders = data.get("folders", {})
+            except Exception:
+                pass
+
+    def _save(self):
+        try:
+            PREFS_FILE.write_text(
+                json.dumps({"policies": self.policies, "folders": self.folders}, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def get_policy(self, key: str) -> str:
+        with self.lock:
+            return self.policies.get(key, "ASK")
+
+    def set_policy(self, key: str, policy: str):
+        with self.lock:
+            if policy == "ASK":
+                self.policies.pop(key, None)
+            else:
+                self.policies[key] = policy
+            self._save()
+
+    def get_folder(self, key: str) -> Path:
+        with self.lock:
+            raw = self.folders.get(key)
+            return Path(raw) if raw else DEFAULT_DOWNLOAD_DIR
+
+    def set_folder(self, key: str, folder: str):
+        with self.lock:
+            self.folders[key] = folder
+            self._save()
+
+    def clear(self):
+        with self.lock:
+            self.policies.clear()
+            self.folders.clear()
+            self._save()
+
+
 class SharedRegistry:
     def __init__(self):
         self.lock = threading.Lock()
         self.files = []
         self.received = []
         self.sharing_screen = False
+        self.approved_tokens = {}        # token -> Path
+        # Autorización de exploración: estrictamente en memoria por sesión
+        self.session_browse_tokens = {}  # key -> token
+        self.valid_browse_tokens = {}    # token -> key
 
     def set_files(self, paths):
         items = []
@@ -90,8 +151,27 @@ class SharedRegistry:
             self.received.insert(0, {"name": name, "size": size, "path": str(path)})
 
 
+def get_allowed_roots():
+    roots = [
+        ("Inicio", Path.home()),
+        ("Descargas", Path.home() / "Downloads"),
+        ("Documentos", Path.home() / "Documents"),
+        ("Escritorio", Path.home() / "Desktop"),
+        ("Imágenes", Path.home() / "Pictures"),
+    ]
+    if os.name == "nt":
+        for letter in string.ascii_uppercase:
+            drive = Path(f"{letter}:\\")
+            if drive.exists():
+                roots.append((f"Disco {letter}:", drive))
+    return [(label, p) for label, p in roots if p.exists()]
+
+
 class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
     registry: SharedRegistry = None
+    trust_store: TrustStore = None
+    ask_approval_callback = None
+    ask_browse_callback = None
     on_received_callback = None
     on_progress_callback = None
 
@@ -99,21 +179,185 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == "/":
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        query = urllib.parse.parse_qs(parsed.query)
+
+        if path == "/":
             self._serve_portal()
-        elif self.path == "/screen":
+        elif path == "/screen":
             self._serve_screen_mjpeg()
-        elif self.path.startswith("/download/"):
-            file_id = self.path[len("/download/"):]
+        elif path.startswith("/download/"):
+            file_id = path[len("/download/"):]
             self._serve_download(file_id)
+        elif path == "/api/browse/list":
+            token = self.headers.get("X-Browse-Token", "")
+            with self.registry.lock:
+                authorized = token in self.registry.valid_browse_tokens
+            if not authorized:
+                self._send_text(403, "Sesión de exploración no autorizada")
+                return
+            req_path = query.get("path", [None])[0]
+            self._serve_browse_list(req_path)
+        elif path == "/api/browse/download":
+            token = self.headers.get("X-Browse-Token", "")
+            with self.registry.lock:
+                authorized = token in self.registry.valid_browse_tokens
+            if not authorized:
+                self._send_text(403, "Sesión de exploración no autorizada")
+                return
+            req_path = query.get("path", [None])[0]
+            self._serve_browse_download(req_path)
         else:
             self._send_text(404, "Ruta no encontrada")
 
     def do_POST(self):
-        if self.path in ("/api/send", "/upload"):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/api/request":
+            self._handle_approval_request()
+        elif path == "/api/browse/request":
+            self._handle_browse_request()
+        elif path in ("/api/send", "/upload"):
             self._receive_stream()
         else:
             self._send_text(404, "Ruta no encontrada")
+
+    def _handle_browse_request(self):
+        sender_ip = self.client_address[0]
+        device_name = urllib.parse.unquote(self.headers.get("X-Device-Name") or sender_ip)
+        key = f"{sender_ip}_{device_name}"
+
+        with self.registry.lock:
+            existing = self.registry.session_browse_tokens.get(key)
+            if existing and existing in self.registry.valid_browse_tokens:
+                self._send_text(200, existing)
+                return
+
+        accepted = self.ask_browse_callback(sender_ip, device_name)
+        if accepted:
+            token = uuid.uuid4().hex
+            with self.registry.lock:
+                self.registry.session_browse_tokens[key] = token
+                self.registry.valid_browse_tokens[token] = key
+            self._send_text(200, token)
+        else:
+            self._send_text(403, "Acceso a archivos rechazado")
+
+    def _resolve_browse_path(self, raw_path):
+        if not raw_path:
+            return Path.home().resolve()
+        try:
+            target = Path(raw_path).resolve()
+            if os.name == "nt":
+                return target
+            home = Path.home().resolve()
+            if target == home or home in target.parents:
+                return target
+            return home
+        except Exception:
+            return Path.home().resolve()
+
+    def _serve_browse_list(self, raw_path):
+        target = self._resolve_browse_path(raw_path)
+        if not target.exists() or not target.is_dir():
+            self._send_text(404, "Carpeta no encontrada")
+            return
+
+        roots_json = [
+            {"name": label, "path": str(p.resolve()), "isDir": True, "size": 0}
+            for label, p in get_allowed_roots()
+        ]
+
+        entries = []
+        try:
+            items = list(target.iterdir())
+            items = [x for x in items if not x.name.startswith(".")]
+            items.sort(key=lambda x: (not x.is_dir(), x.name.lower()))
+            for x in items:
+                try:
+                    is_dir = x.is_dir()
+                    size = 0 if is_dir else x.stat().st_size
+                    entries.append({
+                        "name": x.name,
+                        "path": str(x.resolve()),
+                        "isDir": is_dir,
+                        "size": size,
+                    })
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+        parent_path = str(target.parent) if target.parent != target else None
+        payload = json.dumps({
+            "currentPath": str(target),
+            "parentPath": parent_path,
+            "roots": roots_json,
+            "entries": entries,
+        }).encode("utf-8")
+
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(payload)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def _serve_browse_download(self, raw_path):
+        if not raw_path:
+            self._send_text(404, "Ruta inválida")
+            return
+        target = self._resolve_browse_path(raw_path)
+        if not target.exists() or not target.is_file():
+            self._send_text(404, "Archivo no accesible")
+            return
+        size = target.stat().st_size
+        encoded_name = urllib.parse.quote(target.name)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        with open(target, "rb") as f:
+            while True:
+                chunk = f.read(CHUNK_SIZE)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+
+    def _handle_approval_request(self):
+        sender_ip = self.client_address[0]
+        device_name = urllib.parse.unquote(self.headers.get("X-Device-Name") or sender_ip)
+        file_name = urllib.parse.unquote(self.headers.get("X-File-Name") or "archivo")
+        file_size = int(self.headers.get("X-File-Size", "-1"))
+        key = f"{sender_ip}_{device_name}"
+
+        policy = self.trust_store.get_policy(key)
+        if policy == "BLOCKED":
+            self._send_text(403, "Dispositivo bloqueado")
+            return
+        if policy == "TRUSTED":
+            token = uuid.uuid4().hex
+            with self.registry.lock:
+                self.registry.approved_tokens[token] = self.trust_store.get_folder(key)
+            self._send_text(200, token)
+            return
+
+        accepted, chosen_folder, new_policy = self.ask_approval_callback(
+            sender_ip, device_name, file_name, file_size
+        )
+        if new_policy != "ASK":
+            self.trust_store.set_policy(key, new_policy)
+        if accepted:
+            self.trust_store.set_folder(key, str(chosen_folder))
+            token = uuid.uuid4().hex
+            with self.registry.lock:
+                self.registry.approved_tokens[token] = Path(chosen_folder)
+            self._send_text(200, token)
+        else:
+            self._send_text(403, "Rechazado por el usuario")
 
     def _serve_screen_mjpeg(self):
         if not self.registry.sharing_screen:
@@ -158,67 +402,68 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
 
     def _serve_portal(self):
         files = self.registry.get_files()
-        if not files:
-            files_html = '<p class="empty">La PC aún no seleccionó archivos, pero puedes enviarle archivos desde aquí abajo.</p>'
+        if files:
+            cards = "\n".join(
+                f'<a class="file-card" href="/download/{item["id"]}">'
+                f'<div><div class="fname">{html.escape(item["name"])}</div>'
+                f'<div class="fsize">{format_bytes(item["size"])}</div></div>'
+                f'<span class="btn">Descargar</span></a>'
+                for item in files
+            )
         else:
-            cards = []
-            for f in files:
-                cards.append(
-                    f'<a class="file-card" href="/download/{f["id"]}">'
-                    f'<div><div class="fname">{html.escape(f["name"])}</div>'
-                    f'<div class="fsize">{format_bytes(f["size"])}</div></div>'
-                    f'<span class="btn">Descargar</span></a>'
-                )
-            files_html = "\n".join(cards)
+            cards = '<p class="empty">La PC no seleccionó archivos para compartir, pero puedes enviarle archivos desde abajo.</p>'
 
-        screen_html = ""
+        screen_section = ""
         if self.registry.sharing_screen:
-            screen_html = '<div class="section"><div class="stitle">Pantalla en vivo</div><a class="btn" style="display:inline-block;text-decoration:none;" href="/screen">Ver pantalla de esta PC ahora</a></div>'
+            screen_section = (
+                '<div class="section"><div class="stitle">Pantalla en vivo</div>'
+                '<a class="btn" style="display:inline-block;text-decoration:none;" href="/screen">Ver pantalla de la PC</a></div>'
+            )
 
         page = f"""<!DOCTYPE html>
 <html lang="es">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>LanDrop PC · Transferencia Local</title>
+<title>LanDrop PC</title>
 <style>
-  body {{ margin:0; font-family: system-ui, -apple-system, sans-serif; background:#0e1015; color:#f3f5f8; padding:24px; }}
+  body {{ margin:0; font-family: system-ui, sans-serif; background:#0e1015; color:#f3f5f8; padding:24px; }}
   .wrap {{ max-width:560px; margin:0 auto; }}
   h1 {{ font-size:22px; margin:0 0 6px; }}
   .sub {{ color:#8b93a7; font-size:14px; margin-bottom:24px; }}
   .section {{ background:#171a22; border:1px solid rgba(255,255,255,.08); border-radius:16px; padding:18px; margin-bottom:18px; }}
   .stitle {{ font-size:13px; text-transform:uppercase; letter-spacing:1.2px; color:#8b93a7; margin:0 0 12px; }}
   .file-card {{ display:flex; justify-content:space-between; align-items:center; text-decoration:none; color:inherit; background:rgba(255,255,255,.03); padding:12px 14px; border-radius:12px; margin-bottom:8px; }}
-  .fname {{ font-weight:600; font-size:15px; word-break:break-all; }}
-  .fsize {{ font-size:12px; color:#8b93a7; margin-top:2px; }}
+  .fname {{ font-weight:600; font-size:15px; }}
+  .fsize {{ font-size:12px; color:#8b93a7; }}
   .btn {{ background:#38bdf8; color:#0e1015; font-weight:700; font-size:13px; padding:8px 14px; border-radius:99px; border:none; cursor:pointer; }}
   .empty {{ color:#8b93a7; font-size:14px; margin:0; }}
-  input[type=file] {{ width:100%; margin-bottom:12px; color:#8b93a7; }}
   #status {{ margin-top:10px; font-size:13px; color:#2ed573; }}
 </style>
 </head>
 <body>
 <div class="wrap">
-  <h1>LanDrop PC</h1>
-  <div class="sub">Transferencia directa por red local (LAN / Ethernet / Wi-Fi)</div>
-  {screen_html}
+  <h1>LanDrop · PC</h1>
+  <div class="sub">Transferencia directa en red local</div>
+  {screen_section}
   <div class="section">
-    <div class="stitle">Archivos de esta PC</div>
-    {files_html}
+    <div class="stitle">Archivos disponibles</div>
+    {cards}
   </div>
   <div class="section">
-    <div class="stitle">Enviar archivo a esta PC</div>
-    <input type="file" id="picker" multiple>
+    <div class="stitle">Enviar archivo a la PC</div>
+    <input type="file" id="picker" multiple><br><br>
     <button class="btn" onclick="uploadFiles()">Enviar a la PC</button>
     <div id="status"></div>
   </div>
 </div>
 <script>
-function uploadSingle(file, onProgress) {{
+function uploadSingle(file, token, onProgress) {{
   return new Promise((resolve, reject) => {{
     const xhr = new XMLHttpRequest();
     xhr.open('POST', '/upload', true);
     xhr.setRequestHeader('X-File-Name', encodeURIComponent(file.name));
+    xhr.setRequestHeader('X-Transfer-Token', token);
     xhr.upload.onprogress = (e) => {{
       if (e.lengthComputable) onProgress(Math.round((e.loaded / e.total) * 100));
     }};
@@ -231,41 +476,53 @@ async function uploadFiles() {{
   const input = document.getElementById('picker');
   const status = document.getElementById('status');
   if (!input.files.length) {{ status.textContent = 'Selecciona al menos un archivo.'; return; }}
-  for (const file of input.files) {{
+  for (const f of input.files) {{
+    status.textContent = 'Esperando confirmación en la PC para ' + f.name + '...';
+    const req = await fetch('/api/request', {{
+      method: 'POST',
+      headers: {{
+        'X-Device-Name': encodeURIComponent('Navegador Web'),
+        'X-File-Name': encodeURIComponent(f.name),
+        'X-File-Size': String(f.size)
+      }}
+    }});
+    if (!req.ok) {{ status.textContent = 'Rechazado en la PC.'; return; }}
+    const token = await req.text();
     try {{
-      await uploadSingle(file, (pct) => {{
-        status.textContent = 'Enviando ' + file.name + ' (' + pct + '%)';
+      await uploadSingle(f, token, (pct) => {{
+        status.textContent = 'Enviando ' + f.name + ' (' + pct + '%)';
       }});
     }} catch {{
-      status.textContent = 'Error enviando ' + file.name;
+      status.textContent = 'Error enviando ' + f.name;
       return;
     }}
   }}
-  status.textContent = '¡Enviado (100%) a Descargas/LanDrop!';
+  status.textContent = '¡Enviado correctamente (100%)!';
   input.value = '';
 }}
 </script>
 </body>
 </html>"""
-        body = page.encode("utf-8")
+        data = page.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(data)
 
     def _serve_download(self, file_id):
         item = self.registry.find_file(file_id)
         if not item:
             self._send_text(404, "Archivo no disponible")
             return
+        p: Path = item["path"]
         encoded = urllib.parse.quote(item["name"])
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded}")
         self.send_header("Content-Length", str(item["size"]))
         self.end_headers()
-        with open(item["path"], "rb") as f:
+        with open(p, "rb") as f:
             while True:
                 chunk = f.read(CHUNK_SIZE)
                 if not chunk:
@@ -273,47 +530,55 @@ async function uploadFiles() {{
                 self.wfile.write(chunk)
 
     def _receive_stream(self):
+        token = self.headers.get("X-Transfer-Token")
+        with self.registry.lock:
+            target_dir = self.registry.approved_tokens.pop(token, None) if token else None
+        if target_dir is None:
+            self._send_text(403, "Transferencia no autorizada")
+            return
+
+        target_dir.mkdir(parents=True, exist_ok=True)
         raw_name = self.headers.get("X-File-Name") or f"archivo_{int(time.time())}"
-        file_name = urllib.parse.unquote(raw_name)
-        safe_name = "".join("_" if c in '\\/:*?"<>|' else c for c in file_name)
-        length = int(self.headers.get("Content-Length", "-1"))
-
-        DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-        dest = DOWNLOAD_DIR / safe_name
+        decoded_name = urllib.parse.unquote(raw_name)
+        safe_name = "".join("_" if c in '\\/:*?"<>|' else c for c in decoded_name)
+        dest = target_dir / safe_name
         if dest.exists():
-            stem, ext = os.path.splitext(safe_name)
-            dest = DOWNLOAD_DIR / f"{stem}_{int(time.time())}{ext}"
+            dest = target_dir / f"{dest.stem}_{int(time.time())}{dest.suffix}"
 
+        length = int(self.headers.get("Content-Length", "-1"))
         total = 0
         with open(dest, "wb") as out:
-            remaining = length
-            while remaining != 0:
-                to_read = CHUNK_SIZE if remaining < 0 else min(CHUNK_SIZE, remaining)
-                chunk = self.rfile.read(to_read)
-                if not chunk:
-                    break
-                out.write(chunk)
-                total += len(chunk)
-                if remaining > 0:
+            if length >= 0:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    total += len(chunk)
                     remaining -= len(chunk)
-                if self.on_progress_callback and length > 0:
-                    pct = int((total / length) * 100)
-                    self.on_progress_callback(f"Recibiendo: {safe_name}", pct)
+                    if self.on_progress_callback and length > 0:
+                        self.on_progress_callback(f"Recibiendo: {safe_name}", int((total / length) * 100))
+            else:
+                while True:
+                    chunk = self.rfile.read(CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    total += len(chunk)
 
-        self.registry.add_received(dest.name, total, dest)
-        if self.on_progress_callback:
-            self.on_progress_callback(f"✓ Recibido: {dest.name} (100%)", 100)
+        self.registry.add_received(safe_name, total, dest)
         if self.on_received_callback:
-            self.on_received_callback()
+            self.on_received_callback(safe_name, total)
         self._send_text(200, "OK")
 
-    def _send_text(self, code, msg):
-        body = msg.encode("utf-8")
+    def _send_text(self, code, text):
+        data = text.encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(data)
 
 
 class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -321,46 +586,41 @@ class ThreadedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
 
-class PeerListener(ServiceListener):
+class PeerDiscoveryListener(ServiceListener):
     def __init__(self, on_change):
         self.on_change = on_change
         self.peers = {}
-        self.lock = threading.Lock()
 
     def add_service(self, zc, type_, name):
         info = zc.get_service_info(type_, name)
         if info and info.addresses:
-            host = socket.inet_ntoa(info.addresses[0])
-            short_name = name.replace(f".{type_}", "")
-            if not short_name.startswith(f"LanDrop-{socket.gethostname()[:14]}"):
-                with self.lock:
-                    self.peers[short_name] = (host, info.port)
-                self.on_change()
+            ip = socket.inet_ntoa(info.addresses[0])
+            self.peers[name] = {
+                "name": name.replace(f".{SERVICE_TYPE}", ""),
+                "host": ip,
+                "port": info.port,
+            }
+            self.on_change(list(self.peers.values()))
+
+    def remove_service(self, zc, type_, name):
+        if name in self.peers:
+            del self.peers[name]
+            self.on_change(list(self.peers.values()))
 
     def update_service(self, zc, type_, name):
         self.add_service(zc, type_, name)
 
-    def remove_service(self, zc, type_, name):
-        short_name = name.replace(f".{type_}", "")
-        with self.lock:
-            self.peers.pop(short_name, None)
-        self.on_change()
-
-    def list_peers(self):
-        with self.lock:
-            return [(k, v[0], v[1]) for k, v in self.peers.items()]
-
 
 class ScreenViewerWindow:
-    def __init__(self, parent: tk.Tk, host: str, port: int):
+    def __init__(self, parent, host: str, port: int):
         self.win = tk.Toplevel(parent)
-        self.win.title(f"Pantalla en vivo · {host}:{port}")
-        self.win.geometry("960x560")
-        self.win.configure(bg="black")
+        self.win.title(f"LanDrop · Pantalla de {host}")
+        self.win.geometry("900x540")
+        self.win.configure(bg="#000000")
         self.running = True
-        self.photo = None
-        self.label = tk.Label(self.win, bg="black", text=f"Conectando a {host}:{port}...", fg="#8B93A7")
+        self.label = tk.Label(self.win, bg="#000000", fg="#8B93A7", text="Conectando a pantalla en vivo...")
         self.label.pack(fill="both", expand=True)
+        self.photo = None
         self.win.protocol("WM_DELETE_WINDOW", self._close)
         threading.Thread(target=self._stream_loop, args=(host, port), daemon=True).start()
 
@@ -412,16 +672,216 @@ class ScreenViewerWindow:
         self.win.destroy()
 
 
+class RemoteBrowserWindow:
+    def __init__(self, parent, host: str, port: int, label: str, session_tokens: dict):
+        self.host = host
+        self.port = port
+        self.label = label
+        self.session_tokens = session_tokens
+        self.key = f"{host}:{port}"
+        self.current_entries = []
+        self.parent_path = None
+
+        self.win = tk.Toplevel(parent)
+        self.win.title(f"LanDrop · Explorar archivos de {label}")
+        self.win.geometry("680x540")
+        self.win.configure(bg="#0E1015")
+
+        top = tk.Frame(self.win, bg="#171A22")
+        top.pack(fill="x", padx=12, pady=(12, 6))
+        self.path_label = tk.Label(top, text="Solicitando autorización...", fg="#38BDF8", bg="#171A22", font=("Segoe UI", 9, "bold"))
+        self.path_label.pack(side="left", fill="x", expand=True, padx=10, pady=8)
+        self.up_btn = tk.Button(top, text="⬆ Subir", bg="#252A36", fg="#F3F5F8", relief="flat", command=self._go_up)
+        self.up_btn.pack(side="right", padx=8, pady=6)
+
+        self.roots_frame = tk.Frame(self.win, bg="#0E1015")
+        self.roots_frame.pack(fill="x", padx=12, pady=(0, 6))
+
+        list_frame = tk.Frame(self.win, bg="#171A22")
+        list_frame.pack(fill="both", expand=True, padx=12, pady=4)
+        self.listbox = tk.Listbox(
+            list_frame,
+            selectmode="extended",
+            bg="#171A22",
+            fg="#F3F5F8",
+            selectbackground="#38BDF8",
+            selectforeground="#0E1015",
+            font=("Segoe UI", 10),
+            relief="flat",
+        )
+        self.listbox.pack(side="left", fill="both", expand=True, padx=6, pady=6)
+        sb = tk.Scrollbar(list_frame, command=self.listbox.yview)
+        sb.pack(side="right", fill="y")
+        self.listbox.config(yscrollcommand=sb.set)
+        self.listbox.bind("<Double-Button-1>", self._on_double_click)
+
+        bottom = tk.Frame(self.win, bg="#0E1015")
+        bottom.pack(fill="x", padx=12, pady=(6, 12))
+        self.status_lbl = tk.Label(bottom, text="", fg="#2ED573", bg="#0E1015", font=("Segoe UI", 9))
+        self.status_lbl.pack(anchor="w")
+        self.pbar = ttk.Progressbar(bottom, mode="determinate", maximum=100)
+        self.pbar.pack(fill="x", pady=(4, 8))
+        tk.Button(
+            bottom,
+            text="Copiar seleccionados a esta PC...",
+            bg="#2ED573",
+            fg="#0E1015",
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            cursor="hand2",
+            command=self._copy_selected,
+        ).pack(fill="x", ipady=4)
+
+        threading.Thread(target=self._connect_and_load, args=(None,), daemon=True).start()
+
+    def _request_token(self):
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=65)
+        headers = {
+            "X-Device-Name": urllib.parse.quote(socket.gethostname()),
+            "Connection": "close",
+        }
+        conn.request("POST", "/api/browse/request", headers=headers)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="ignore").strip()
+        conn.close()
+        return body if 200 <= resp.status < 300 else None
+
+    def _connect_and_load(self, path):
+        try:
+            token = self.session_tokens.get(self.key)
+            if not token:
+                self.win.after(0, lambda: self.path_label.config(text=f"Esperando autorización en {self.label}..."))
+                token = self._request_token()
+                if not token:
+                    self.win.after(0, lambda: self.path_label.config(text="Acceso rechazado por el equipo remoto.", fg="#FF4757"))
+                    return
+                self.session_tokens[self.key] = token
+
+            q = f"?path={urllib.parse.quote(path)}" if path else ""
+            conn = http.client.HTTPConnection(self.host, self.port, timeout=20)
+            conn.request("GET", f"/api/browse/list{q}", headers={"X-Browse-Token": token, "Connection": "close"})
+            resp = conn.getresponse()
+            if resp.status == 403:
+                conn.close()
+                self.session_tokens.pop(self.key, None)
+                token = self._request_token()
+                if not token:
+                    self.win.after(0, lambda: self.path_label.config(text="Acceso rechazado.", fg="#FF4757"))
+                    return
+                self.session_tokens[self.key] = token
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=20)
+                conn.request("GET", f"/api/browse/list{q}", headers={"X-Browse-Token": token, "Connection": "close"})
+                resp = conn.getresponse()
+
+            data = json.loads(resp.read().decode("utf-8"))
+            conn.close()
+            self.win.after(0, lambda: self._render_listing(data))
+        except Exception as e:
+            self.win.after(0, lambda: self.path_label.config(text=f"Error: {e}", fg="#FF4757"))
+
+    def _render_listing(self, data):
+        self.path_label.config(text=data.get("currentPath", ""), fg="#38BDF8")
+        self.parent_path = data.get("parentPath")
+        self.up_btn.config(state="normal" if self.parent_path else "disabled")
+
+        for w in self.roots_frame.winfo_children():
+            w.destroy()
+        for r in data.get("roots", []):
+            tk.Button(
+                self.roots_frame,
+                text=r["name"],
+                bg="#252A36",
+                fg="#F3F5F8",
+                font=("Segoe UI", 8),
+                relief="flat",
+                command=lambda p=r["path"]: threading.Thread(target=self._connect_and_load, args=(p,), daemon=True).start(),
+            ).pack(side="left", padx=(0, 4))
+
+        self.current_entries = data.get("entries", [])
+        self.listbox.delete(0, "end")
+        for entry in self.current_entries:
+            icon = "📁" if entry["isDir"] else "📄"
+            size_txt = "" if entry["isDir"] else f"  ({format_bytes(entry.get('size', 0))})"
+            self.listbox.insert("end", f"{icon} {entry['name']}{size_txt}")
+
+    def _go_up(self):
+        if self.parent_path:
+            threading.Thread(target=self._connect_and_load, args=(self.parent_path,), daemon=True).start()
+
+    def _on_double_click(self, _event):
+        sel = self.listbox.curselection()
+        if not sel:
+            return
+        entry = self.current_entries[sel[0]]
+        if entry["isDir"]:
+            threading.Thread(target=self._connect_and_load, args=(entry["path"],), daemon=True).start()
+
+    def _copy_selected(self):
+        indices = self.listbox.curselection()
+        files = [self.current_entries[i] for i in indices if not self.current_entries[i]["isDir"]]
+        if not files:
+            self.status_lbl.config(text="Selecciona uno o más archivos (no carpetas).", fg="#FBBF24")
+            return
+        dest_dir = filedialog.askdirectory(initialdir=str(DEFAULT_DOWNLOAD_DIR), title="Elegir carpeta donde guardar")
+        if not dest_dir:
+            return
+        threading.Thread(target=self._download_worker, args=(files, Path(dest_dir)), daemon=True).start()
+
+    def _download_worker(self, files, dest_dir: Path):
+        token = self.session_tokens.get(self.key)
+        if not token:
+            return
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for idx, f in enumerate(files, start=1):
+            name = f["name"]
+            self.win.after(0, lambda n=name, i=idx, tot=len(files): self.status_lbl.config(
+                text=f"Copiando ({i}/{tot}): {n}", fg="#38BDF8"
+            ))
+            try:
+                q = urllib.parse.quote(f["path"])
+                conn = http.client.HTTPConnection(self.host, self.port, timeout=120)
+                conn.request("GET", f"/api/browse/download?path={q}", headers={"X-Browse-Token": token, "Connection": "close"})
+                resp = conn.getresponse()
+                if not (200 <= resp.status < 300):
+                    conn.close()
+                    continue
+                total = int(resp.getheader("Content-Length") or f.get("size", 0))
+                out_path = dest_dir / name
+                if out_path.exists():
+                    out_path = dest_dir / f"{out_path.stem}_{int(time.time())}{out_path.suffix}"
+                got = 0
+                with open(out_path, "wb") as out:
+                    while True:
+                        chunk = resp.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        got += len(chunk)
+                        if total > 0:
+                            pct = int((got / total) * 100)
+                            self.win.after(0, lambda p=pct: self.pbar.config(value=p))
+                conn.close()
+            except Exception as e:
+                self.win.after(0, lambda err=e: self.status_lbl.config(text=f"Error: {err}", fg="#FF4757"))
+                return
+        self.win.after(0, lambda: (
+            self.pbar.config(value=100),
+            self.status_lbl.config(text=f"✓ {len(files)} archivo(s) copiados en {dest_dir}", fg="#2ED573"),
+        ))
+
+
 class LanDropApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("LanDrop · PC")
-        self.root.geometry("560x820")
+        self.root.geometry("580x860")
         self.root.configure(bg="#0E1015")
 
         self.registry = SharedRegistry()
+        self.trust_store = TrustStore()
         self.ui_queue = queue.Queue()
         self.local_ip = get_best_local_ip()
+        self.client_browse_tokens = {}  # "host:port" -> token (en memoria por sesión)
 
         self._build_ui()
         self._start_services()
@@ -446,7 +906,6 @@ class LanDropApp:
             font=("Segoe UI", 10),
         ).pack(pady=(2, 0))
 
-        # 1. Archivos
         send_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
         send_card.pack(fill="x", padx=20, pady=5)
         tk.Label(send_card, text="1. ARCHIVOS A ENVIAR", fg=muted, bg=card, font=("Segoe UI", 9, "bold")).pack(
@@ -467,7 +926,6 @@ class LanDropApp:
         )
         self.files_label.pack(anchor="w", padx=14, pady=(0, 10))
 
-        # 2. IP manual + Pantalla + Detectados
         peers_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
         peers_card.pack(fill="x", padx=20, pady=5)
         tk.Label(
@@ -493,17 +951,27 @@ class LanDropApp:
         ip_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 6))
         tk.Button(
             ip_row,
-            text="Enviar a IP",
+            text="Enviar",
             bg=accent,
             fg=bg,
             font=("Segoe UI", 9, "bold"),
             relief="flat",
             cursor="hand2",
             command=self._send_to_manual_ip,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 4))
         tk.Button(
             ip_row,
-            text="Ver pantalla",
+            text="Explorar",
+            bg="#2ED573",
+            fg=bg,
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            cursor="hand2",
+            command=self._browse_manual_ip,
+        ).pack(side="left", padx=(0, 4))
+        tk.Button(
+            ip_row,
+            text="Pantalla",
             bg="#252A36",
             fg=fg,
             font=("Segoe UI", 9, "bold"),
@@ -516,7 +984,6 @@ class LanDropApp:
         self.peers_frame.pack(fill="x", padx=14, pady=(0, 10))
         self._render_peers([])
 
-        # 3. Transmisión de pantalla de esta PC
         screen_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
         screen_card.pack(fill="x", padx=20, pady=5)
         tk.Label(
@@ -538,7 +1005,6 @@ class LanDropApp:
         )
         self.share_screen_btn.pack(fill="x", padx=14, pady=(0, 10))
 
-        # Progreso + porcentaje
         prog_card = tk.Frame(self.root, bg=bg)
         prog_card.pack(fill="x", padx=20, pady=4)
         self.status_label = tk.Label(prog_card, text="", fg="#2ED573", bg=bg, font=("Segoe UI", 10, "bold"))
@@ -546,7 +1012,6 @@ class LanDropApp:
         self.progress_bar = ttk.Progressbar(prog_card, mode="determinate", maximum=100)
         self.progress_bar.pack(fill="x", pady=(4, 2))
 
-        # 4. QR + Recibidos
         qr_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
         qr_card.pack(fill="both", expand=True, padx=20, pady=(5, 14))
         tk.Label(
@@ -568,7 +1033,7 @@ class LanDropApp:
         right_col.pack(side="left", fill="both", expand=True, padx=(14, 0))
         tk.Label(
             right_col,
-            text="Recibidos en Descargas/LanDrop:",
+            text="Recibidos:",
             fg=fg,
             bg=card,
             font=("Segoe UI", 9, "bold"),
@@ -583,201 +1048,406 @@ class LanDropApp:
             anchor="nw",
         )
         self.received_list.pack(fill="both", expand=True, pady=(4, 6))
+
+        btn_row = tk.Frame(right_col, bg=card)
+        btn_row.pack(anchor="w")
         tk.Button(
-            right_col,
-            text="Abrir carpeta LanDrop",
+            btn_row,
+            text="Abrir carpeta",
             bg="#252A36",
             fg=fg,
             font=("Segoe UI", 9),
             relief="flat",
             cursor="hand2",
             command=self._open_downloads,
-        ).pack(anchor="w")
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            btn_row,
+            text="Limpiar permisos",
+            bg="#252A36",
+            fg=muted,
+            font=("Segoe UI", 9),
+            relief="flat",
+            cursor="hand2",
+            command=self._clear_trust,
+        ).pack(side="left")
+
+    def _ask_browse_sync(self, sender_ip, device_name):
+        event = threading.Event()
+        result_box = {"accepted": False}
+
+        def show_dialog():
+            dlg = tk.Toplevel(self.root)
+            dlg.title("Autorizar acceso a archivos")
+            dlg.geometry("420x210")
+            dlg.configure(bg="#171A22")
+            dlg.grab_set()
+
+            tk.Label(dlg, text="¿Autorizar acceso a tus archivos?", fg="#F3F5F8", bg="#171A22", font=("Segoe UI", 12, "bold")).pack(
+                anchor="w", padx=18, pady=(16, 6)
+            )
+            tk.Label(dlg, text=f"Equipo: {device_name} ({sender_ip})", fg="#38BDF8", bg="#171A22", font=("Segoe UI", 9, "bold")).pack(
+                anchor="w", padx=18
+            )
+            tk.Label(
+                dlg,
+                text="Podrá explorar tus carpetas y elegir archivos para copiar.\nEste permiso queda activo solo mientras LanDrop siga abierto.",
+                fg="#8B93A7",
+                bg="#171A22",
+                font=("Segoe UI", 9),
+                justify="left",
+            ).pack(anchor="w", padx=18, pady=(6, 14))
+
+            actions = tk.Frame(dlg, bg="#171A22")
+            actions.pack(fill="x", padx=18, pady=(0, 14))
+
+            def finish(acc):
+                result_box["accepted"] = acc
+                dlg.destroy()
+                event.set()
+
+            tk.Button(
+                actions, text="Rechazar", bg="#252A36", fg="#8B93A7", relief="flat", command=lambda: finish(False)
+            ).pack(side="left")
+            tk.Button(
+                actions,
+                text="Autorizar sesión",
+                bg="#2ED573",
+                fg="#0E1015",
+                font=("Segoe UI", 9, "bold"),
+                relief="flat",
+                command=lambda: finish(True),
+            ).pack(side="right", ipadx=10)
+
+            dlg.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+
+        self.root.after(0, show_dialog)
+        event.wait(timeout=60)
+        return result_box["accepted"]
+
+    def _ask_approval_sync(self, sender_ip, device_name, file_name, file_size):
+        event = threading.Event()
+        result_box = {"accepted": False, "folder": str(DEFAULT_DOWNLOAD_DIR), "policy": "ASK"}
+
+        def show_dialog():
+            dlg = tk.Toplevel(self.root)
+            dlg.title("Confirmar archivo entrante")
+            dlg.geometry("420x290")
+            dlg.configure(bg="#171A22")
+            dlg.grab_set()
+
+            tk.Label(dlg, text="¿Aceptar archivo entrante?", fg="#F3F5F8", bg="#171A22", font=("Segoe UI", 12, "bold")).pack(
+                anchor="w", padx=18, pady=(16, 6)
+            )
+            tk.Label(dlg, text=f"De: {device_name} ({sender_ip})", fg="#38BDF8", bg="#171A22", font=("Segoe UI", 9, "bold")).pack(
+                anchor="w", padx=18
+            )
+            tk.Label(
+                dlg,
+                text=f"{file_name} · {format_bytes(file_size)}",
+                fg="#F3F5F8",
+                bg="#171A22",
+                font=("Segoe UI", 10),
+            ).pack(anchor="w", padx=18, pady=(4, 10))
+
+            folder_var = tk.StringVar(value=str(DEFAULT_DOWNLOAD_DIR))
+            frow = tk.Frame(dlg, bg="#171A22")
+            frow.pack(fill="x", padx=18, pady=(0, 8))
+            tk.Label(frow, textvariable=folder_var, fg="#8B93A7", bg="#0E1015", font=("Segoe UI", 8), anchor="w").pack(
+                side="left", fill="x", expand=True, ipady=5, padx=(0, 6)
+            )
+
+            def pick_folder():
+                d = filedialog.askdirectory(initialdir=folder_var.get())
+                if d:
+                    folder_var.set(d)
+
+            tk.Button(frow, text="Carpeta...", bg="#252A36", fg="#F3F5F8", relief="flat", command=pick_folder).pack(side="right")
+
+            trust_var = tk.BooleanVar(value=False)
+            tk.Checkbutton(
+                dlg,
+                text="Confiar siempre en este dispositivo (no volver a preguntar)",
+                variable=trust_var,
+                bg="#171A22",
+                fg="#F3F5F8",
+                selectcolor="#0E1015",
+                activebackground="#171A22",
+                activeforeground="#F3F5F8",
+                font=("Segoe UI", 9),
+            ).pack(anchor="w", padx=14, pady=(2, 10))
+
+            actions = tk.Frame(dlg, bg="#171A22")
+            actions.pack(fill="x", padx=18, pady=(4, 14))
+
+            def finish(acc, pol):
+                result_box["accepted"] = acc
+                result_box["folder"] = folder_var.get()
+                result_box["policy"] = pol
+                dlg.destroy()
+                event.set()
+
+            tk.Button(
+                actions, text="Bloquear", bg="#FF4757", fg="white", relief="flat", command=lambda: finish(False, "BLOCKED")
+            ).pack(side="left")
+            tk.Button(
+                actions, text="Rechazar", bg="#252A36", fg="#8B93A7", relief="flat", command=lambda: finish(False, "ASK")
+            ).pack(side="left", padx=8)
+            tk.Button(
+                actions,
+                text="Aceptar",
+                bg="#2ED573",
+                fg="#0E1015",
+                font=("Segoe UI", 9, "bold"),
+                relief="flat",
+                command=lambda: finish(True, "TRUSTED" if trust_var.get() else "ASK"),
+            ).pack(side="right", ipadx=12)
+
+            dlg.protocol("WM_DELETE_WINDOW", lambda: finish(False, "ASK"))
+
+        self.root.after(0, show_dialog)
+        event.wait(timeout=60)
+        return result_box["accepted"], result_box["folder"], result_box["policy"]
 
     def _start_services(self):
         LanDropHttpHandler.registry = self.registry
-        LanDropHttpHandler.on_received_callback = lambda: self.ui_queue.put(("received", None))
-        LanDropHttpHandler.on_progress_callback = lambda lbl, pct: self.ui_queue.put(("progress", (lbl, pct)))
+        LanDropHttpHandler.trust_store = self.trust_store
+        LanDropHttpHandler.ask_approval_callback = self._ask_approval_sync
+        LanDropHttpHandler.ask_browse_callback = self._ask_browse_sync
+        LanDropHttpHandler.on_received_callback = lambda n, s: self.ui_queue.put(("received", n, s))
+        LanDropHttpHandler.on_progress_callback = lambda lbl, pct: self.ui_queue.put(("progress", lbl, pct))
         self.httpd = ThreadedHTTPServer(("0.0.0.0", PORT), LanDropHttpHandler)
         threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
 
-        self.zeroconf = Zeroconf()
-        host_short = socket.gethostname()[:14]
+        self.zc = Zeroconf()
+        hostname = socket.gethostname().split(".")[0] or "PC-Windows"
         info = ServiceInfo(
             SERVICE_TYPE,
-            f"LanDrop-{host_short}.{SERVICE_TYPE}",
+            f"LanDrop-{hostname}.{SERVICE_TYPE}",
             addresses=[socket.inet_aton(self.local_ip)],
             port=PORT,
+            properties={"platform": "windows"},
         )
-        try:
-            self.zeroconf.register_service(info)
-        except Exception:
-            pass
-        self.listener = PeerListener(lambda: self.ui_queue.put(("peers", None)))
-        self.browser = ServiceBrowser(self.zeroconf, SERVICE_TYPE, self.listener)
+        self.zc.register_service(info)
+        self.service_info = info
+        self.listener = PeerDiscoveryListener(lambda peers: self.ui_queue.put(("peers", peers)))
+        self.browser = ServiceBrowser(self.zc, SERVICE_TYPE, self.listener)
 
     def _poll_queue(self):
         try:
             while True:
-                kind, payload = self.ui_queue.get_nowait()
-                if kind == "peers":
-                    self._render_peers(self.listener.list_peers())
-                elif kind == "received":
-                    self._render_received()
-                elif kind == "progress":
-                    label, pct = payload
-                    self.status_label.config(text=f"{label} · {pct}%", fg="#2ED573")
-                    self.progress_bar["value"] = pct
-                elif kind == "error":
-                    self.status_label.config(text=payload, fg="#FF4757")
+                msg = self.ui_queue.get_nowait()
+                if msg[0] == "peers":
+                    self._render_peers(msg[1])
+                elif msg[0] == "received":
+                    self._refresh_received()
+                    self.status_label.config(text=f"✓ Recibido: {msg[1]} (100%)", fg="#2ED573")
+                    self.progress_bar["value"] = 100
+                elif msg[0] == "progress":
+                    self.status_label.config(text=f"{msg[1]} ({msg[2]}%)", fg="#38BDF8")
+                    self.progress_bar["value"] = msg[2]
+                elif msg[0] == "status":
+                    self.status_label.config(text=msg[1], fg=msg[2])
         except queue.Empty:
             pass
         self.root.after(100, self._poll_queue)
 
-    def _toggle_share_screen(self):
-        self.registry.sharing_screen = not self.registry.sharing_screen
-        if self.registry.sharing_screen:
-            self.share_screen_btn.config(text="Detener transmisión de pantalla", bg="#FF4757", fg="#0E1015")
-            self.status_label.config(text=f"Transmitiendo pantalla en http://{self.local_ip}:{PORT}/screen", fg="#38BDF8")
-        else:
-            self.share_screen_btn.config(text="Compartir mi pantalla", bg="#252A36", fg="#F3F5F8")
-            self.status_label.config(text="Transmisión detenida", fg="#8B93A7")
-
-    def _parse_manual_host(self):
-        raw = self.manual_ip_var.get().strip()
-        raw = raw.replace("http://", "").replace("https://", "").split("/")[0]
-        if not raw:
-            return None
-        if ":" in raw:
-            host, port_str = raw.split(":", 1)
-            port = int(port_str) if port_str.isdigit() else PORT
-        else:
-            host, port = raw, PORT
-        return host, port
-
-    def _watch_manual_ip(self):
-        parsed = self._parse_manual_host()
-        if not parsed:
-            self.status_label.config(text="Escribe la IP del equipo a ver", fg="#FFA502")
-            return
-        ScreenViewerWindow(self.root, parsed[0], parsed[1])
-
-    def _pick_files(self):
-        paths = filedialog.askopenfilenames(title="Seleccionar archivos para enviar")
-        if not paths:
-            return
-        items = self.registry.set_files(paths)
-        preview = "\n".join(f"• {x['name']} ({format_bytes(x['size'])})" for x in items[:4])
-        if len(items) > 4:
-            preview += f"\n... y {len(items) - 4} más"
-        self.files_label.config(text=preview, fg="#F3F5F8")
-
     def _render_peers(self, peers):
         for w in self.peers_frame.winfo_children():
             w.destroy()
-        if not peers:
+        filtered = [p for p in peers if p["host"] != self.local_ip]
+        if not filtered:
             tk.Label(
                 self.peers_frame,
-                text="Si no aparece automático, escribe arriba la IP del otro equipo.",
+                text="Si no aparece automático, escribe arriba la IP del equipo.",
                 fg="#8B93A7",
                 bg="#171A22",
                 font=("Segoe UI", 9),
             ).pack(anchor="w")
             return
-        for name, host, port in peers:
-            row = tk.Frame(self.peers_frame, bg="#202430")
+        for peer in filtered:
+            row = tk.Frame(self.peers_frame, bg="#1F2430")
             row.pack(fill="x", pady=3)
-            tk.Label(row, text=f"{name} ({host})", fg="#F3F5F8", bg="#202430", font=("Segoe UI", 9, "bold")).pack(
-                side="left", padx=10, pady=7
-            )
+            tk.Label(
+                row,
+                text=f"{peer['name']} ({peer['host']})",
+                fg="#F3F5F8",
+                bg="#1F2430",
+                font=("Segoe UI", 9, "bold"),
+            ).pack(side="left", padx=8, pady=6)
             tk.Button(
                 row,
                 text="Ver pantalla",
                 bg="#252A36",
                 fg="#F3F5F8",
-                font=("Segoe UI", 9),
+                font=("Segoe UI", 8, "bold"),
                 relief="flat",
                 cursor="hand2",
-                command=lambda h=host, p=port: ScreenViewerWindow(self.root, h, p),
-            ).pack(side="right", padx=(0, 6), pady=5)
+                command=lambda p=peer: ScreenViewerWindow(self.root, p["host"], p["port"]),
+            ).pack(side="right", padx=(0, 6), pady=4)
             tk.Button(
                 row,
-                text="Enviar",
+                text="Explorar",
                 bg="#38BDF8",
                 fg="#0E1015",
-                font=("Segoe UI", 9, "bold"),
+                font=("Segoe UI", 8, "bold"),
                 relief="flat",
                 cursor="hand2",
-                command=lambda h=host, p=port, n=name: self._send_to_peer(h, p, n),
-            ).pack(side="right", padx=6, pady=5)
+                command=lambda p=peer: RemoteBrowserWindow(self.root, p["host"], p["port"], p["name"], self.client_browse_tokens),
+            ).pack(side="right", padx=(0, 4), pady=4)
+            tk.Button(
+                row,
+                text="Enviar →",
+                bg="#2ED573",
+                fg="#0E1015",
+                font=("Segoe UI", 8, "bold"),
+                relief="flat",
+                cursor="hand2",
+                command=lambda p=peer: self._send_to_peer(p),
+            ).pack(side="right", padx=6, pady=4)
+
+    def _parse_manual_host(self):
+        raw = self.manual_ip_var.get().strip().replace("http://", "").replace("https://", "").split("/")[0]
+        if not raw:
+            return None
+        parts = raw.split(":")
+        host = parts[0].strip()
+        port = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else PORT
+        return host, port
 
     def _send_to_manual_ip(self):
         parsed = self._parse_manual_host()
         if not parsed:
-            self.status_label.config(text="Escribe la IP del destino (ej: 192.168.1.45)", fg="#FFA502")
+            self.status_label.config(text="Escribe una IP válida primero.", fg="#FBBF24")
             return
-        self._send_to_peer(parsed[0], parsed[1], parsed[0])
+        self._send_to_peer({"name": parsed[0], "host": parsed[0], "port": parsed[1]})
 
-    def _send_to_peer(self, host, port, name):
+    def _browse_manual_ip(self):
+        parsed = self._parse_manual_host()
+        if not parsed:
+            self.status_label.config(text="Escribe una IP válida primero.", fg="#FBBF24")
+            return
+        RemoteBrowserWindow(self.root, parsed[0], parsed[1], parsed[0], self.client_browse_tokens)
+
+    def _watch_manual_ip(self):
+        parsed = self._parse_manual_host()
+        if not parsed:
+            self.status_label.config(text="Escribe una IP válida primero.", fg="#FBBF24")
+            return
+        ScreenViewerWindow(self.root, parsed[0], parsed[1])
+
+    def _toggle_share_screen(self):
+        self.registry.sharing_screen = not self.registry.sharing_screen
+        if self.registry.sharing_screen:
+            self.share_screen_btn.config(text="Detener transmisión de pantalla", bg="#FF4757", fg="#FFFFFF")
+            self.status_label.config(text=f"Transmitiendo pantalla en {self.local_ip}:{PORT}", fg="#2ED573")
+        else:
+            self.share_screen_btn.config(text="Compartir mi pantalla", bg="#252A36", fg="#F3F5F8")
+            self.status_label.config(text="Transmisión detenida", fg="#8B93A7")
+
+    def _pick_files(self):
+        paths = filedialog.askopenfilenames(title="Selecciona archivos para enviar")
+        if paths:
+            items = self.registry.set_files(paths)
+            names = "\n".join(f"• {i['name']} ({format_bytes(i['size'])})" for i in items[:4])
+            if len(items) > 4:
+                names += f"\n... y {len(items) - 4} más"
+            self.files_label.config(text=names, fg="#F3F5F8")
+
+    def _send_to_peer(self, peer):
         files = self.registry.get_files()
         if not files:
-            self.status_label.config(text="Primero elige al menos un archivo.", fg="#FFA502")
+            self.status_label.config(text="Primero elige al menos un archivo.", fg="#FBBF24")
             return
+        self.progress_bar["value"] = 0
+        threading.Thread(target=self._send_worker, args=(peer, files), daemon=True).start()
 
-        def worker():
-            for idx, item in enumerate(files, 1):
-                total_size = item["size"]
-                self.ui_queue.put(("progress", (f"Enviando ({idx}/{len(files)}): {item['name']}", 0)))
-                try:
-                    conn = http.client.HTTPConnection(host, port, timeout=60)
-                    conn.putrequest("POST", "/api/send")
-                    conn.putheader("Content-Type", "application/octet-stream")
-                    conn.putheader("Content-Length", str(total_size))
-                    conn.putheader("X-File-Name", urllib.parse.quote(item["name"]))
-                    conn.endheaders()
+    def _send_worker(self, peer, files):
+        try:
+            for idx, item in enumerate(files, start=1):
+                self.ui_queue.put(("status", f"Esperando confirmación en {peer['name']} ({item['name']})...", "#38BDF8"))
+                req_conn = http.client.HTTPConnection(peer["host"], peer["port"], timeout=65)
+                req_headers = {
+                    "X-Device-Name": urllib.parse.quote(socket.gethostname()),
+                    "X-File-Name": urllib.parse.quote(item["name"]),
+                    "X-File-Size": str(item["size"]),
+                    "Connection": "close",
+                }
+                req_conn.request("POST", "/api/request", body=b"", headers=req_headers)
+                req_resp = req_conn.getresponse()
+                token = req_resp.read().decode("utf-8", errors="ignore").strip()
+                req_conn.close()
 
-                    sent = 0
-                    with open(item["path"], "rb") as f:
-                        while True:
-                            chunk = f.read(CHUNK_SIZE)
-                            if not chunk:
-                                break
-                            conn.send(chunk)
-                            sent += len(chunk)
-                            pct = int((sent / total_size) * 100) if total_size > 0 else 100
-                            self.ui_queue.put(("progress", (f"Enviando ({idx}/{len(files)}): {item['name']}", pct)))
-
-                    resp = conn.getresponse()
-                    resp.read()
-                    conn.close()
-                except Exception as e:
-                    self.ui_queue.put(("error", f"Error enviando a {name}: {e}"))
+                if not (200 <= req_resp.status < 300):
+                    self.ui_queue.put(("status", f"Envío rechazado por {peer['name']}", "#FF4757"))
                     return
-            self.ui_queue.put(("progress", (f"✓ Completado hacia {name}", 100)))
 
-        threading.Thread(target=worker, daemon=True).start()
+                self.ui_queue.put(("progress", f"Enviando ({idx}/{len(files)}): {item['name']}", 0))
+                conn = http.client.HTTPConnection(peer["host"], peer["port"], timeout=120)
+                headers = {
+                    "Content-Type": "application/octet-stream",
+                    "Content-Length": str(item["size"]),
+                    "X-File-Name": urllib.parse.quote(item["name"]),
+                    "X-Transfer-Token": token,
+                    "Connection": "close",
+                }
+                conn.putrequest("POST", "/api/send")
+                for k, v in headers.items():
+                    conn.putheader(k, v)
+                conn.endheaders()
 
-    def _render_received(self):
+                sent = 0
+                total = max(item["size"], 1)
+                with open(item["path"], "rb") as f:
+                    while True:
+                        chunk = f.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        conn.send(chunk)
+                        sent += len(chunk)
+                        self.ui_queue.put(("progress", f"Enviando: {item['name']}", int((sent / total) * 100)))
+
+                resp = conn.getresponse()
+                resp.read()
+                conn.close()
+                if not (200 <= resp.status < 300):
+                    raise RuntimeError(f"HTTP {resp.status}")
+
+            self.ui_queue.put(("progress", f"¡Enviado a {peer['name']}!", 100))
+            self.ui_queue.put(("status", f"✓ Enviado (100%) a {peer['name']}", "#2ED573"))
+        except Exception as e:
+            self.ui_queue.put(("status", f"Error enviando: {e}", "#FF4757"))
+
+    def _refresh_received(self):
         with self.registry.lock:
-            items = list(self.registry.received)[:5]
-        if not items:
-            return
-        text = "\n".join(f"✓ {x['name']} ({format_bytes(x['size'])})" for x in items)
-        self.received_list.config(text=text, fg="#2ED573")
+            items = list(self.registry.received[:6])
+        txt = "\n".join(f"• {i['name']} ({format_bytes(i['size'])})" for i in items) or "Ninguno aún"
+        self.received_list.config(text=txt, fg="#2ED573" if items else "#8B93A7")
 
     def _open_downloads(self):
-        DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
-        try:
-            os.startfile(str(DOWNLOAD_DIR))
-        except Exception:
-            webbrowser.open(str(DOWNLOAD_DIR))
+        DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(DEFAULT_DOWNLOAD_DIR)
+        else:
+            webbrowser.open(DEFAULT_DOWNLOAD_DIR.as_uri())
+
+    def _clear_trust(self):
+        self.trust_store.clear()
+        with self.registry.lock:
+            self.registry.session_browse_tokens.clear()
+            self.registry.valid_browse_tokens.clear()
+        self.client_browse_tokens.clear()
+        self.status_label.config(text="Permisos de dispositivos y sesiones restablecidos", fg="#38BDF8")
 
     def _on_close(self):
         self.registry.sharing_screen = False
         try:
+            self.zc.unregister_service(self.service_info)
+            self.zc.close()
+        except Exception:
+            pass
+        try:
             self.httpd.shutdown()
-            self.zeroconf.unregister_all_services()
-            self.zeroconf.close()
         except Exception:
             pass
         self.root.destroy()
