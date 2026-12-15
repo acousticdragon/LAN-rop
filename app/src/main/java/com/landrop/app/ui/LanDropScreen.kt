@@ -52,6 +52,7 @@ import com.landrop.app.util.SharedFileItem
 
 enum class DropTab(val label: String) {
     SEND("Enviar"),
+    SCREEN("Pantalla"),
     RECEIVE("Recibir / QR")
 }
 
@@ -59,6 +60,7 @@ enum class DropTab(val label: String) {
 fun LanDropScreen(
     activeTab: DropTab,
     onTabChange: (DropTab) -> Unit,
+    isTvDevice: Boolean,
     connectionLabel: String,
     localIp: String?,
     manualIp: String,
@@ -67,6 +69,7 @@ fun LanDropScreen(
     receivedFiles: List<ReceivedFileItem>,
     lanPeers: List<LanPeer>,
     wifiDirectState: WifiDirectState,
+    isSharingScreen: Boolean,
     transferStatus: String?,
     transferProgress: Float?,
     receiveProgress: TransferProgressState?,
@@ -76,7 +79,9 @@ fun LanDropScreen(
     onSendToLanPeer: (LanPeer) -> Unit,
     onDiscoverWifiDirect: () -> Unit,
     onConnectWifiDirect: (android.net.wifi.p2p.WifiP2pDevice) -> Unit,
-    onSendToWifiDirectOwner: (String) -> Unit
+    onSendToWifiDirectOwner: (String) -> Unit,
+    onToggleScreenShare: () -> Unit,
+    onWatchScreenHost: (String, Int) -> Unit
 ) {
     Box(
         modifier = Modifier
@@ -90,7 +95,7 @@ fun LanDropScreen(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = "LANDROP",
+                text = if (isTvDevice) "LANDROP TV" else "LANDROP",
                 color = TextPrimary,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
@@ -120,7 +125,7 @@ fun LanDropScreen(
                             .clip(RoundedCornerShape(50))
                             .background(if (selected) Color.White.copy(alpha = 0.12f) else Color.Transparent)
                             .clickable { onTabChange(tab) }
-                            .padding(horizontal = 22.dp, vertical = 8.dp)
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = tab.label,
@@ -142,8 +147,8 @@ fun LanDropScreen(
                 Spacer(modifier = Modifier.height(10.dp))
             }
 
-            if (activeTab == DropTab.SEND) {
-                SendTabContent(
+            when (activeTab) {
+                DropTab.SEND -> SendTabContent(
                     manualIp = manualIp,
                     onManualIpChange = onManualIpChange,
                     sharedFiles = sharedFiles,
@@ -159,11 +164,148 @@ fun LanDropScreen(
                     onConnectWifiDirect = onConnectWifiDirect,
                     onSendToWifiDirectOwner = onSendToWifiDirectOwner
                 )
-            } else {
-                ReceiveTabContent(
+                DropTab.SCREEN -> ScreenTabContent(
+                    isTvDevice = isTvDevice,
+                    localIp = localIp,
+                    manualIp = manualIp,
+                    onManualIpChange = onManualIpChange,
+                    lanPeers = lanPeers,
+                    wifiDirectState = wifiDirectState,
+                    isSharingScreen = isSharingScreen,
+                    onToggleScreenShare = onToggleScreenShare,
+                    onScanQr = onScanQr,
+                    onWatchScreenHost = onWatchScreenHost
+                )
+                DropTab.RECEIVE -> ReceiveTabContent(
                     localIp = localIp,
                     receivedFiles = receivedFiles,
                     sharedCount = sharedFiles.size
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ScreenTabContent(
+    isTvDevice: Boolean,
+    localIp: String?,
+    manualIp: String,
+    onManualIpChange: (String) -> Unit,
+    lanPeers: List<LanPeer>,
+    wifiDirectState: WifiDirectState,
+    isSharingScreen: Boolean,
+    onToggleScreenShare: () -> Unit,
+    onScanQr: () -> Unit,
+    onWatchScreenHost: (String, Int) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        if (!isTvDevice) {
+            SectionCard(title = "1. Transmitir mi pantalla en vivo") {
+                Text(
+                    text = if (isSharingScreen && localIp != null)
+                        "Transmitiendo en vivo. Cualquier PC, celular o Android TV puede verla conectándose a $localIp:${LocalHttpServer.PORT}"
+                    else
+                        "Comparte tu pantalla por Wi-Fi, Ethernet o Wi-Fi Direct con mínima latencia y sin internet.",
+                    color = if (isSharingScreen) SuccessGreen else TextMuted,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                Button(
+                    onClick = onToggleScreenShare,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (isSharingScreen) Color(0xFFFF4757) else AccentBlue,
+                        contentColor = BgDark
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = if (isSharingScreen) "Detener transmisión" else "Compartir mi pantalla",
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        SectionCard(title = if (isTvDevice) "Ver pantalla de celular o PC" else "2. Ver pantalla de otro equipo") {
+            OutlinedTextField(
+                value = manualIp,
+                onValueChange = onManualIpChange,
+                singleLine = true,
+                placeholder = { Text("IP del equipo (ej: 192.168.1.50)", color = TextMuted, fontSize = 13.sp) },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    focusedBorderColor = AccentBlue,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.15f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (!isTvDevice) {
+                    Button(
+                        onClick = onScanQr,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = Color.White.copy(alpha = 0.12f),
+                            contentColor = TextPrimary
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Escanear QR", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                Button(
+                    onClick = {
+                        val cleaned = manualIp.trim().removePrefix("http://").removePrefix("https://").substringBefore("/")
+                        if (cleaned.isNotBlank()) {
+                            val parts = cleaned.split(":")
+                            val h = parts[0].trim()
+                            val p = parts.getOrNull(1)?.toIntOrNull() ?: LocalHttpServer.PORT
+                            onWatchScreenHost(h, p)
+                        }
+                    },
+                    enabled = manualIp.isNotBlank(),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = BgDark),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text("Ver pantalla", fontWeight = FontWeight.Bold)
+                }
+            }
+
+            if (lanPeers.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                lanPeers.forEach { peer ->
+                    PeerRow(
+                        name = peer.serviceName,
+                        subtitle = "${peer.host}:${peer.port}",
+                        actionLabel = "Ver",
+                        enabled = true,
+                        onClick = { onWatchScreenHost(peer.host, peer.port) }
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                }
+            }
+
+            if (wifiDirectState.connectedGroupOwnerIp != null && !wifiDirectState.isGroupOwner) {
+                Spacer(modifier = Modifier.height(8.dp))
+                PeerRow(
+                    name = "Equipo conectado (Wi-Fi Direct)",
+                    subtitle = wifiDirectState.connectedGroupOwnerIp,
+                    actionLabel = "Ver",
+                    enabled = true,
+                    onClick = { onWatchScreenHost(wifiDirectState.connectedGroupOwnerIp, LocalHttpServer.PORT) }
                 )
             }
         }
@@ -447,7 +589,7 @@ private fun ReceiveTabContent(
                         text = if (sharedCount > 0)
                             "Escanea el QR o abre esa dirección para descargar ($sharedCount archivo/s) o enviar archivos aquí."
                         else
-                            "Abre esa dirección en cualquier navegador (o escanéala desde otro LanDrop) para transferir archivos.",
+                            "Abre esa dirección en cualquier navegador (o escanéala desde otro LanDrop) para transferir archivos o ver la pantalla.",
                         color = TextMuted,
                         fontSize = 12.sp,
                         textAlign = TextAlign.Center

@@ -1,7 +1,12 @@
 package com.landrop.app
 
 import android.Manifest
+import android.app.UiModeManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -21,9 +26,11 @@ import androidx.lifecycle.lifecycleScope
 import com.landrop.app.network.LanDiscoveryManager
 import com.landrop.app.network.LocalHttpServer
 import com.landrop.app.network.WifiDirectManager
+import com.landrop.app.screen.ScreenCaptureService
 import com.landrop.app.ui.DropTab
 import com.landrop.app.ui.LanDropScreen
 import com.landrop.app.ui.QrScannerScreen
+import com.landrop.app.ui.ScreenViewerScreen
 import com.landrop.app.ui.theme.LanDropTheme
 import com.landrop.app.util.NetworkUtils
 import com.landrop.app.util.SharedFileItem
@@ -43,10 +50,14 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
+        val isTvDevice = uiModeManager.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+
         setContent {
             LanDropTheme {
-                var activeTab by remember { mutableStateOf(DropTab.SEND) }
+                var activeTab by remember { mutableStateOf(if (isTvDevice) DropTab.SCREEN else DropTab.SEND) }
                 var showQrScanner by remember { mutableStateOf(false) }
+                var viewingScreenTarget by remember { mutableStateOf<Pair<String, Int>?>(null) }
                 var manualIp by remember { mutableStateOf("") }
                 var localIp by remember { mutableStateOf(NetworkUtils.getBestLocalIpAddress()) }
                 var connectionLabel by remember { mutableStateOf(NetworkUtils.getConnectionLabel()) }
@@ -58,6 +69,7 @@ class MainActivity : ComponentActivity() {
                 val receiveProgress by httpServer.receiveProgress.collectAsStateWithLifecycle()
                 val lanPeers by nsdManager.peers.collectAsStateWithLifecycle()
                 val wifiDirectState by wifiDirectManager.state.collectAsStateWithLifecycle()
+                val isSharingScreen by ScreenCaptureService.isSharing.collectAsStateWithLifecycle()
 
                 val filePicker = rememberLauncherForActivityResult(
                     contract = ActivityResultContracts.OpenMultipleDocuments()
@@ -86,6 +98,19 @@ class MainActivity : ComponentActivity() {
                     contract = ActivityResultContracts.RequestPermission()
                 ) { granted ->
                     if (granted) showQrScanner = true
+                }
+
+                val screenCaptureLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.StartActivityForResult()
+                ) { res ->
+                    if (res.resultCode == RESULT_OK && res.data != null) {
+                        val intent = Intent(this, ScreenCaptureService::class.java).apply {
+                            action = ScreenCaptureService.ACTION_START
+                            putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, res.resultCode)
+                            putExtra(ScreenCaptureService.EXTRA_DATA, res.data)
+                        }
+                        ContextCompat.startForegroundService(this, intent)
+                    }
                 }
 
                 LaunchedEffect(Unit) {
@@ -139,14 +164,23 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                if (showQrScanner) {
+                val target = viewingScreenTarget
+                if (target != null) {
+                    ScreenViewerScreen(
+                        targetHost = target.first,
+                        targetPort = target.second,
+                        onClose = { viewingScreenTarget = null }
+                    )
+                } else if (showQrScanner) {
                     QrScannerScreen(
                         onQrScanned = { scanned ->
                             showQrScanner = false
                             val parsed = parseHostAndPort(scanned)
                             if (parsed != null) {
                                 manualIp = if (parsed.second == LocalHttpServer.PORT) parsed.first else "${parsed.first}:${parsed.second}"
-                                if (sharedFiles.isNotEmpty()) {
+                                if (activeTab == DropTab.SCREEN) {
+                                    viewingScreenTarget = parsed
+                                } else if (sharedFiles.isNotEmpty()) {
                                     sendFilesToHost(parsed.first, parsed.second, parsed.first)
                                 } else {
                                     transferStatus = "IP cargada desde QR: $manualIp"
@@ -160,6 +194,7 @@ class MainActivity : ComponentActivity() {
                     LanDropScreen(
                         activeTab = activeTab,
                         onTabChange = { activeTab = it },
+                        isTvDevice = isTvDevice,
                         connectionLabel = connectionLabel,
                         localIp = localIp,
                         manualIp = manualIp,
@@ -168,6 +203,7 @@ class MainActivity : ComponentActivity() {
                         receivedFiles = receivedFiles,
                         lanPeers = lanPeers,
                         wifiDirectState = wifiDirectState,
+                        isSharingScreen = isSharingScreen,
                         transferStatus = transferStatus,
                         transferProgress = transferProgress,
                         receiveProgress = receiveProgress,
@@ -203,6 +239,19 @@ class MainActivity : ComponentActivity() {
                         },
                         onSendToWifiDirectOwner = { ownerIp ->
                             sendFilesToHost(ownerIp, LocalHttpServer.PORT, "Wi-Fi Direct")
+                        },
+                        onToggleScreenShare = {
+                            if (isSharingScreen) {
+                                startService(Intent(this, ScreenCaptureService::class.java).apply {
+                                    action = ScreenCaptureService.ACTION_STOP
+                                })
+                            } else {
+                                val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                                screenCaptureLauncher.launch(mgr.createScreenCaptureIntent())
+                            }
+                        },
+                        onWatchScreenHost = { host, port ->
+                            viewingScreenTarget = host to port
                         }
                     )
                 }

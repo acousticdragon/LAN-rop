@@ -1,6 +1,7 @@
 import html
 import http.client
 import http.server
+import io
 import os
 import queue
 import socket
@@ -14,8 +15,9 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, ttk
 
+import mss
 import qrcode
-from PIL import ImageTk
+from PIL import Image, ImageTk
 from zeroconf import ServiceBrowser, ServiceInfo, ServiceListener, Zeroconf
 
 PORT = 8080
@@ -55,6 +57,7 @@ class SharedRegistry:
         self.lock = threading.Lock()
         self.files = []
         self.received = []
+        self.sharing_screen = False
 
     def set_files(self, paths):
         items = []
@@ -98,6 +101,8 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             self._serve_portal()
+        elif self.path == "/screen":
+            self._serve_screen_mjpeg()
         elif self.path.startswith("/download/"):
             file_id = self.path[len("/download/"):]
             self._serve_download(file_id)
@@ -109,6 +114,47 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
             self._receive_stream()
         else:
             self._send_text(404, "Ruta no encontrada")
+
+    def _serve_screen_mjpeg(self):
+        if not self.registry.sharing_screen:
+            self._send_text(503, "Pantalla no compartida")
+            return
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.end_headers()
+
+        with mss.mss() as sct:
+            monitor = sct.monitors[1]
+            while self.registry.sharing_screen:
+                t0 = time.monotonic()
+                raw = sct.grab(monitor)
+                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                if img.width > 1280:
+                    ratio = 1280.0 / img.width
+                    img = img.resize((1280, int(img.height * ratio)), Image.BILINEAR)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=68)
+                jpg = buf.getvalue()
+
+                try:
+                    self.wfile.write(
+                        f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n".encode("ascii")
+                    )
+                    self.wfile.write(jpg)
+                    self.wfile.write(b"\r\n")
+                    self.wfile.flush()
+                except Exception:
+                    break
+
+                elapsed = time.monotonic() - t0
+                if elapsed < 0.030:
+                    time.sleep(0.030 - elapsed)
 
     def _serve_portal(self):
         files = self.registry.get_files()
@@ -124,6 +170,10 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
                     f'<span class="btn">Descargar</span></a>'
                 )
             files_html = "\n".join(cards)
+
+        screen_html = ""
+        if self.registry.sharing_screen:
+            screen_html = '<div class="section"><div class="stitle">Pantalla en vivo</div><a class="btn" style="display:inline-block;text-decoration:none;" href="/screen">Ver pantalla de esta PC ahora</a></div>'
 
         page = f"""<!DOCTYPE html>
 <html lang="es">
@@ -151,6 +201,7 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
 <div class="wrap">
   <h1>LanDrop PC</h1>
   <div class="sub">Transferencia directa por red local (LAN / Ethernet / Wi-Fi)</div>
+  {screen_html}
   <div class="section">
     <div class="stitle">Archivos de esta PC</div>
     {files_html}
@@ -300,11 +351,72 @@ class PeerListener(ServiceListener):
             return [(k, v[0], v[1]) for k, v in self.peers.items()]
 
 
+class ScreenViewerWindow:
+    def __init__(self, parent: tk.Tk, host: str, port: int):
+        self.win = tk.Toplevel(parent)
+        self.win.title(f"Pantalla en vivo · {host}:{port}")
+        self.win.geometry("960x560")
+        self.win.configure(bg="black")
+        self.running = True
+        self.photo = None
+        self.label = tk.Label(self.win, bg="black", text=f"Conectando a {host}:{port}...", fg="#8B93A7")
+        self.label.pack(fill="both", expand=True)
+        self.win.protocol("WM_DELETE_WINDOW", self._close)
+        threading.Thread(target=self._stream_loop, args=(host, port), daemon=True).start()
+
+    def _stream_loop(self, host: str, port: int):
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=10)
+            conn.request("GET", "/screen")
+            resp = conn.getresponse()
+            if resp.status != 200:
+                self.win.after(0, lambda: self.label.config(text="El equipo remoto no está transmitiendo su pantalla."))
+                return
+
+            while self.running:
+                content_length = -1
+                while self.running:
+                    line = resp.fp.readline().decode("ascii", errors="ignore").strip()
+                    if not line:
+                        if content_length > 0:
+                            break
+                        continue
+                    if line.lower().startswith("content-length:"):
+                        try:
+                            content_length = int(line.split(":", 1)[1].strip())
+                        except ValueError:
+                            content_length = -1
+
+                if content_length <= 0 or content_length > 8_000_000:
+                    continue
+                jpg = resp.fp.read(content_length)
+                if len(jpg) != content_length:
+                    break
+                img = Image.open(io.BytesIO(jpg))
+                self.win.after(0, lambda im=img: self._update_frame(im))
+        except Exception as e:
+            if self.running:
+                self.win.after(0, lambda: self.label.config(text=f"Desconectado: {e}"))
+
+    def _update_frame(self, img: Image.Image):
+        if not self.running:
+            return
+        w = max(self.win.winfo_width(), 320)
+        h = max(self.win.winfo_height(), 240)
+        img.thumbnail((w, h), Image.BILINEAR)
+        self.photo = ImageTk.PhotoImage(img)
+        self.label.config(image=self.photo, text="")
+
+    def _close(self):
+        self.running = False
+        self.win.destroy()
+
+
 class LanDropApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("LanDrop · PC")
-        self.root.geometry("540x760")
+        self.root.geometry("560x820")
         self.root.configure(bg="#0E1015")
 
         self.registry = SharedRegistry()
@@ -324,7 +436,7 @@ class LanDropApp:
         accent = "#38BDF8"
 
         header = tk.Frame(self.root, bg=bg)
-        header.pack(fill="x", padx=20, pady=(16, 8))
+        header.pack(fill="x", padx=20, pady=(14, 6))
         tk.Label(header, text="LANDROP", fg=fg, bg=bg, font=("Segoe UI", 16, "bold")).pack()
         tk.Label(
             header,
@@ -336,7 +448,7 @@ class LanDropApp:
 
         # 1. Archivos
         send_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
-        send_card.pack(fill="x", padx=20, pady=6)
+        send_card.pack(fill="x", padx=20, pady=5)
         tk.Label(send_card, text="1. ARCHIVOS A ENVIAR", fg=muted, bg=card, font=("Segoe UI", 9, "bold")).pack(
             anchor="w", padx=14, pady=(10, 6)
         )
@@ -355,12 +467,12 @@ class LanDropApp:
         )
         self.files_label.pack(anchor="w", padx=14, pady=(0, 10))
 
-        # 2. IP manual + Detectados
+        # 2. IP manual + Pantalla + Detectados
         peers_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
-        peers_card.pack(fill="x", padx=20, pady=6)
+        peers_card.pack(fill="x", padx=20, pady=5)
         tk.Label(
             peers_card,
-            text="2. ENVIAR POR IP MANUAL O DETECTADOS EN RED",
+            text="2. CONEXIÓN POR IP MANUAL O DETECTADOS",
             fg=muted,
             bg=card,
             font=("Segoe UI", 9, "bold"),
@@ -378,7 +490,7 @@ class LanDropApp:
             relief="flat",
             font=("Segoe UI", 10),
         )
-        ip_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 8))
+        ip_entry.pack(side="left", fill="x", expand=True, ipady=6, padx=(0, 6))
         tk.Button(
             ip_row,
             text="Enviar a IP",
@@ -388,13 +500,45 @@ class LanDropApp:
             relief="flat",
             cursor="hand2",
             command=self._send_to_manual_ip,
-        ).pack(side="right")
+        ).pack(side="left", padx=(0, 6))
+        tk.Button(
+            ip_row,
+            text="Ver pantalla",
+            bg="#252A36",
+            fg=fg,
+            font=("Segoe UI", 9, "bold"),
+            relief="flat",
+            cursor="hand2",
+            command=self._watch_manual_ip,
+        ).pack(side="left")
 
         self.peers_frame = tk.Frame(peers_card, bg=card)
         self.peers_frame.pack(fill="x", padx=14, pady=(0, 10))
         self._render_peers([])
 
-        # Barra de progreso + porcentaje
+        # 3. Transmisión de pantalla de esta PC
+        screen_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
+        screen_card.pack(fill="x", padx=20, pady=5)
+        tk.Label(
+            screen_card,
+            text="3. TRANSMITIR PANTALLA DE ESTA PC (SIN INTERNET)",
+            fg=muted,
+            bg=card,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w", padx=14, pady=(10, 6))
+        self.share_screen_btn = tk.Button(
+            screen_card,
+            text="Compartir mi pantalla",
+            bg="#252A36",
+            fg=fg,
+            font=("Segoe UI", 10, "bold"),
+            relief="flat",
+            cursor="hand2",
+            command=self._toggle_share_screen,
+        )
+        self.share_screen_btn.pack(fill="x", padx=14, pady=(0, 10))
+
+        # Progreso + porcentaje
         prog_card = tk.Frame(self.root, bg=bg)
         prog_card.pack(fill="x", padx=20, pady=4)
         self.status_label = tk.Label(prog_card, text="", fg="#2ED573", bg=bg, font=("Segoe UI", 10, "bold"))
@@ -402,12 +546,12 @@ class LanDropApp:
         self.progress_bar = ttk.Progressbar(prog_card, mode="determinate", maximum=100)
         self.progress_bar.pack(fill="x", pady=(4, 2))
 
-        # 3. QR + Recibidos
+        # 4. QR + Recibidos
         qr_card = tk.Frame(self.root, bg=card, highlightbackground="#262B38", highlightthickness=1)
-        qr_card.pack(fill="both", expand=True, padx=20, pady=(6, 14))
+        qr_card.pack(fill="both", expand=True, padx=20, pady=(5, 14))
         tk.Label(
             qr_card,
-            text="3. CÓDIGO QR (ESCANEAR CON EL CELULAR) Y RECIBIDOS",
+            text="4. CÓDIGO QR Y ARCHIVOS RECIBIDOS",
             fg=muted,
             bg=card,
             font=("Segoe UI", 9, "bold"),
@@ -416,7 +560,7 @@ class LanDropApp:
         bottom_row = tk.Frame(qr_card, bg=card)
         bottom_row.pack(fill="both", expand=True, padx=14, pady=(0, 10))
 
-        qr_img = qrcode.make(f"http://{self.local_ip}:{PORT}").resize((155, 155))
+        qr_img = qrcode.make(f"http://{self.local_ip}:{PORT}").resize((150, 150))
         self.qr_photo = ImageTk.PhotoImage(qr_img)
         tk.Label(bottom_row, image=self.qr_photo, bg="white", bd=6).pack(side="left", anchor="n")
 
@@ -490,6 +634,34 @@ class LanDropApp:
             pass
         self.root.after(100, self._poll_queue)
 
+    def _toggle_share_screen(self):
+        self.registry.sharing_screen = not self.registry.sharing_screen
+        if self.registry.sharing_screen:
+            self.share_screen_btn.config(text="Detener transmisión de pantalla", bg="#FF4757", fg="#0E1015")
+            self.status_label.config(text=f"Transmitiendo pantalla en http://{self.local_ip}:{PORT}/screen", fg="#38BDF8")
+        else:
+            self.share_screen_btn.config(text="Compartir mi pantalla", bg="#252A36", fg="#F3F5F8")
+            self.status_label.config(text="Transmisión detenida", fg="#8B93A7")
+
+    def _parse_manual_host(self):
+        raw = self.manual_ip_var.get().strip()
+        raw = raw.replace("http://", "").replace("https://", "").split("/")[0]
+        if not raw:
+            return None
+        if ":" in raw:
+            host, port_str = raw.split(":", 1)
+            port = int(port_str) if port_str.isdigit() else PORT
+        else:
+            host, port = raw, PORT
+        return host, port
+
+    def _watch_manual_ip(self):
+        parsed = self._parse_manual_host()
+        if not parsed:
+            self.status_label.config(text="Escribe la IP del equipo a ver", fg="#FFA502")
+            return
+        ScreenViewerWindow(self.root, parsed[0], parsed[1])
+
     def _pick_files(self):
         paths = filedialog.askopenfilenames(title="Seleccionar archivos para enviar")
         if not paths:
@@ -506,7 +678,7 @@ class LanDropApp:
         if not peers:
             tk.Label(
                 self.peers_frame,
-                text="Si no aparece automático, escribe arriba la IP del celular.",
+                text="Si no aparece automático, escribe arriba la IP del otro equipo.",
                 fg="#8B93A7",
                 bg="#171A22",
                 font=("Segoe UI", 9),
@@ -520,6 +692,16 @@ class LanDropApp:
             )
             tk.Button(
                 row,
+                text="Ver pantalla",
+                bg="#252A36",
+                fg="#F3F5F8",
+                font=("Segoe UI", 9),
+                relief="flat",
+                cursor="hand2",
+                command=lambda h=host, p=port: ScreenViewerWindow(self.root, h, p),
+            ).pack(side="right", padx=(0, 6), pady=5)
+            tk.Button(
+                row,
                 text="Enviar",
                 bg="#38BDF8",
                 fg="#0E1015",
@@ -527,20 +709,14 @@ class LanDropApp:
                 relief="flat",
                 cursor="hand2",
                 command=lambda h=host, p=port, n=name: self._send_to_peer(h, p, n),
-            ).pack(side="right", padx=8, pady=5)
+            ).pack(side="right", padx=6, pady=5)
 
     def _send_to_manual_ip(self):
-        raw = self.manual_ip_var.get().strip()
-        raw = raw.replace("http://", "").replace("https://", "").split("/")[0]
-        if not raw:
+        parsed = self._parse_manual_host()
+        if not parsed:
             self.status_label.config(text="Escribe la IP del destino (ej: 192.168.1.45)", fg="#FFA502")
             return
-        if ":" in raw:
-            host, port_str = raw.split(":", 1)
-            port = int(port_str) if port_str.isdigit() else PORT
-        else:
-            host, port = raw, PORT
-        self._send_to_peer(host, port, host)
+        self._send_to_peer(parsed[0], parsed[1], parsed[0])
 
     def _send_to_peer(self, host, port, name):
         files = self.registry.get_files()
@@ -597,6 +773,7 @@ class LanDropApp:
             webbrowser.open(str(DOWNLOAD_DIR))
 
     def _on_close(self):
+        self.registry.sharing_screen = False
         try:
             self.httpd.shutdown()
             self.zeroconf.unregister_all_services()

@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.landrop.app.screen.ScreenCaptureService
 import com.landrop.app.util.NetworkUtils
 import com.landrop.app.util.ReceivedFileItem
 import com.landrop.app.util.SharedFileItem
@@ -32,7 +33,7 @@ import java.nio.charset.StandardCharsets
 
 data class TransferProgressState(
     val label: String,
-    val progress: Float? // null = indeterminado, 0f..1f = porcentaje exacto
+    val progress: Float?
 )
 
 class LocalHttpServer(
@@ -85,6 +86,7 @@ class LocalHttpServer(
 
     private fun handleClient(socket: Socket) {
         socket.use { s ->
+            s.tcpNoDelay = true
             s.soTimeout = 30000
             val input = BufferedInputStream(s.getInputStream(), CHUNK_SIZE)
             val output = BufferedOutputStream(s.getOutputStream(), CHUNK_SIZE)
@@ -109,6 +111,7 @@ class LocalHttpServer(
 
             when {
                 method == "GET" && path == "/" -> servePortalHtml(output)
+                method == "GET" && path == "/screen" -> serveScreenStream(s, output)
                 method == "GET" && path.startsWith("/download/") -> {
                     val id = path.removePrefix("/download/")
                     serveFileDownload(id, output)
@@ -122,6 +125,42 @@ class LocalHttpServer(
                 else -> sendTextResponse(output, 404, "Not Found", "Ruta no encontrada")
             }
             output.flush()
+        }
+    }
+
+    private fun serveScreenStream(socket: Socket, output: OutputStream) {
+        if (!ScreenCaptureService.isSharing.value) {
+            sendTextResponse(output, 503, "Service Unavailable", "La transmisión de pantalla no está activa")
+            return
+        }
+        val header = ("HTTP/1.1 200 OK\r\n" +
+            "Content-Type: multipart/x-mixed-replace; boundary=frame\r\n" +
+            "Cache-Control: no-cache, no-store, must-revalidate\r\n" +
+            "Connection: close\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
+        output.write(header)
+        output.flush()
+
+        var lastSeq = -1L
+        try {
+            while (!socket.isClosed && ScreenCaptureService.isSharing.value) {
+                val seq = ScreenCaptureService.frameSequence.get()
+                if (seq == lastSeq) {
+                    synchronized(ScreenCaptureService.frameLock) {
+                        ScreenCaptureService.frameLock.wait(250)
+                    }
+                    continue
+                }
+                lastSeq = seq
+                val jpg = ScreenCaptureService.latestFrame.get() ?: continue
+                val partHeader = ("--frame\r\n" +
+                    "Content-Type: image/jpeg\r\n" +
+                    "Content-Length: ${jpg.size}\r\n\r\n").toByteArray(StandardCharsets.US_ASCII)
+                output.write(partHeader)
+                output.write(jpg)
+                output.write("\r\n".toByteArray(StandardCharsets.US_ASCII))
+                output.flush()
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -140,6 +179,13 @@ class LocalHttpServer(
                   </a>"""
             }
         }
+
+        val screenCard = if (ScreenCaptureService.isSharing.value) {
+            """<div class="section">
+                <div class="stitle">Pantalla en vivo</div>
+                <a class="btn" style="display:inline-block;text-decoration:none;" href="/screen">Ver pantalla del teléfono ahora</a>
+               </div>"""
+        } else ""
 
         val html = """<!DOCTYPE html>
 <html lang="es">
@@ -167,6 +213,7 @@ class LocalHttpServer(
 <div class="wrap">
   <h1>LanDrop</h1>
   <div class="sub">Transferencia directa por red local (LAN / Ethernet / Wi-Fi)</div>
+  $screenCard
   <div class="section">
     <div class="stitle">Archivos del teléfono</div>
     $filesHtml
