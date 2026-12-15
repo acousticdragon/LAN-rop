@@ -558,8 +558,10 @@ class MainActivity : ComponentActivity() {
                             connectAndBrowse(host, port, label)
                         },
                         onBrowseNavigatePath = { newPath ->
-                            val t = browseTarget ?: return@LanDropScreen
-                            connectAndBrowse(t.first, t.second, t.third, newPath)
+                            val t = browseTarget
+                            if (t != null) {
+                                connectAndBrowse(t.first, t.second, t.third, newPath)
+                            }
                         },
                         thumbnailCache = thumbnailCache,
                         onRequestThumbnail = { remotePath ->
