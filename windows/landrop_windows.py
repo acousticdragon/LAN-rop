@@ -1008,6 +1008,7 @@ class LanDropApp:
         self.ui_queue = queue.Queue()
         self.local_ip = get_best_local_ip()
         self.client_browse_tokens = {}  # "host:port" -> token (en memoria por sesión)
+        self.cancel_transfer = threading.Event()
 
         self._build_ui()
         self._start_services()
@@ -1133,8 +1134,22 @@ class LanDropApp:
 
         prog_card = tk.Frame(self.root, bg=bg)
         prog_card.pack(fill="x", padx=20, pady=4)
-        self.status_label = tk.Label(prog_card, text="", fg="#2ED573", bg=bg, font=("Segoe UI", 10, "bold"))
-        self.status_label.pack(anchor="w")
+        prog_top = tk.Frame(prog_card, bg=bg)
+        prog_top.pack(fill="x")
+        self.status_label = tk.Label(prog_top, text="", fg="#2ED573", bg=bg, font=("Segoe UI", 10, "bold"))
+        self.status_label.pack(side="left", anchor="w")
+        self.cancel_btn = tk.Button(
+            prog_top,
+            text="Cancelar",
+            bg="#FF4757",
+            fg="#FFFFFF",
+            font=("Segoe UI", 8, "bold"),
+            relief="flat",
+            cursor="hand2",
+            command=self._cancel_transfer,
+            state="disabled",
+        )
+        self.cancel_btn.pack(side="right")
         self.progress_bar = ttk.Progressbar(prog_card, mode="determinate", maximum=100)
         self.progress_bar.pack(fill="x", pady=(4, 2))
 
@@ -1541,73 +1556,105 @@ class LanDropApp:
                 names += f"\n... y {len(items) - 4} más"
             self.files_label.config(text=names, fg="#F3F5F8")
 
+    def _cancel_transfer(self):
+        self.cancel_transfer.set()
+        self.cancel_btn.config(state="disabled")
+        self.status_label.config(text="Envío cancelado", fg="#FF4757")
+
     def _send_to_peer(self, peer):
         files = self.registry.get_files()
         if not files:
             self.status_label.config(text="Primero elige al menos un archivo.", fg="#FBBF24")
             return
+        self.cancel_transfer.clear()
+        self.cancel_btn.config(state="normal")
         self.progress_bar["value"] = 0
         threading.Thread(target=self._send_worker, args=(peer, files), daemon=True).start()
 
     def _send_worker(self, peer, files):
         try:
             for idx, item in enumerate(files, start=1):
-                self.ui_queue.put(("status", f"Esperando confirmación en {peer['name']} ({item['name']})...", "#38BDF8"))
-                req_conn = http.client.HTTPConnection(peer["host"], peer["port"], timeout=65)
-                req_headers = {
-                    "X-Device-Name": urllib.parse.quote(socket.gethostname()),
-                    "X-File-Name": urllib.parse.quote(item["name"]),
-                    "X-File-Size": str(item["size"]),
-                    "Connection": "close",
-                }
-                req_conn.request("POST", "/api/request", body=b"", headers=req_headers)
-                req_resp = req_conn.getresponse()
-                token = req_resp.read().decode("utf-8", errors="ignore").strip()
-                req_conn.close()
+                sent_ok = False
+                attempt = 0
+                while not self.cancel_transfer.is_set() and not sent_ok:
+                    attempt += 1
+                    try:
+                        msg_wait = (
+                            f"Esperando confirmación en {peer['name']} ({item['name']})..."
+                            if attempt == 1
+                            else f"Reconectando con {peer['name']} (intento {attempt}): {item['name']}"
+                        )
+                        self.ui_queue.put(("status", msg_wait, "#38BDF8"))
+                        req_conn = http.client.HTTPConnection(peer["host"], peer["port"], timeout=65)
+                        req_headers = {
+                            "X-Device-Name": urllib.parse.quote(socket.gethostname()),
+                            "X-File-Name": urllib.parse.quote(item["name"]),
+                            "X-File-Size": str(item["size"]),
+                            "Connection": "close",
+                        }
+                        req_conn.request("POST", "/api/request", body=b"", headers=req_headers)
+                        req_resp = req_conn.getresponse()
+                        token = req_resp.read().decode("utf-8", errors="ignore").strip()
+                        req_conn.close()
 
-                if not (200 <= req_resp.status < 300):
-                    self.ui_queue.put(("status", f"Envío rechazado por {peer['name']}", "#FF4757"))
-                    return
+                        if req_resp.status == 403:
+                            self.ui_queue.put(("status", f"Envío rechazado por {peer['name']}", "#FF4757"))
+                            return
+                        if not (200 <= req_resp.status < 300):
+                            raise RuntimeError(f"HTTP {req_resp.status}")
 
-                self.ui_queue.put(("progress", f"Enviando ({idx}/{len(files)}): {item['name']}", 0))
-                conn = http.client.HTTPConnection(peer["host"], peer["port"], timeout=300)
-                headers = {
-                    "Content-Type": "application/octet-stream",
-                    "Content-Length": str(item["size"]),
-                    "X-File-Name": urllib.parse.quote(item["name"]),
-                    "X-Transfer-Token": token,
-                    "Connection": "close",
-                }
-                conn.putrequest("POST", "/api/send")
-                for k, v in headers.items():
-                    conn.putheader(k, v)
-                conn.endheaders()
+                        self.ui_queue.put(("progress", f"Enviando ({idx}/{len(files)}): {item['name']}", 0))
+                        conn = http.client.HTTPConnection(peer["host"], peer["port"], timeout=300)
+                        headers = {
+                            "Content-Type": "application/octet-stream",
+                            "Content-Length": str(item["size"]),
+                            "X-File-Name": urllib.parse.quote(item["name"]),
+                            "X-Transfer-Token": token,
+                            "Connection": "close",
+                        }
+                        conn.putrequest("POST", "/api/send")
+                        for k, v in headers.items():
+                            conn.putheader(k, v)
+                        conn.endheaders()
 
-                sent = 0
-                last_pct = -1
-                total = max(item["size"], 1)
-                with open(item["path"], "rb") as f:
-                    while True:
-                        chunk = f.read(CHUNK_SIZE)
-                        if not chunk:
-                            break
-                        conn.send(chunk)
-                        sent += len(chunk)
-                        pct = int((sent / total) * 100)
-                        if pct != last_pct:
-                            last_pct = pct
-                            self.ui_queue.put(("progress", f"Enviando: {item['name']}", pct))
+                        sent = 0
+                        last_pct = -1
+                        total = max(item["size"], 1)
+                        with open(item["path"], "rb") as f:
+                            while not self.cancel_transfer.is_set():
+                                chunk = f.read(CHUNK_SIZE)
+                                if not chunk:
+                                    break
+                                conn.send(chunk)
+                                sent += len(chunk)
+                                pct = int((sent / total) * 100)
+                                if pct != last_pct:
+                                    last_pct = pct
+                                    self.ui_queue.put(("progress", f"Enviando: {item['name']}", pct))
 
-                resp = conn.getresponse()
-                resp.read()
-                conn.close()
-                if not (200 <= resp.status < 300):
-                    raise RuntimeError(f"HTTP {resp.status}")
+                        if self.cancel_transfer.is_set():
+                            conn.close()
+                            self.ui_queue.put(("status", "Envío cancelado", "#FF4757"))
+                            return
 
-            self.ui_queue.put(("progress", f"¡Enviado a {peer['name']}!", 100))
-            self.ui_queue.put(("status", f"✓ Enviado (100%) a {peer['name']}", "#2ED573"))
-        except Exception as e:
-            self.ui_queue.put(("status", f"Error enviando: {e}", "#FF4757"))
+                        resp = conn.getresponse()
+                        resp.read()
+                        conn.close()
+                        if not (200 <= resp.status < 300):
+                            raise RuntimeError(f"HTTP {resp.status}")
+                        sent_ok = True
+                    except Exception:
+                        if self.cancel_transfer.is_set():
+                            self.ui_queue.put(("status", "Envío cancelado", "#FF4757"))
+                            return
+                        self.ui_queue.put(("status", f"Conexión perdida. Reconectando {item['name']}...", "#FBBF24"))
+                        self.cancel_transfer.wait(2.5)
+
+            if not self.cancel_transfer.is_set():
+                self.ui_queue.put(("progress", f"¡Enviado a {peer['name']}!", 100))
+                self.ui_queue.put(("status", f"✓ Enviado (100%) a {peer['name']}", "#2ED573"))
+        finally:
+            self.root.after(0, lambda: self.cancel_btn.config(state="disabled"))
 
     def _refresh_received(self):
         with self.registry.lock:

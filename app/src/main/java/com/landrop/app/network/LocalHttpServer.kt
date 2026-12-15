@@ -50,6 +50,12 @@ data class TransferProgressState(
     val progress: Float?
 )
 
+sealed class ApprovalResult {
+    data class Approved(val token: String) : ApprovalResult()
+    object Rejected : ApprovalResult()
+    object NetworkError : ApprovalResult()
+}
+
 class LocalHttpServer(
     private val context: Context,
     private val scope: CoroutineScope,
@@ -966,7 +972,7 @@ async function uploadFiles() {
         port: Int,
         file: SharedFileItem,
         exactSize: Long
-    ): String? {
+    ): ApprovalResult {
         var conn: HttpURLConnection? = null
         return try {
             val url = URL("http://$host:$port/api/request")
@@ -982,13 +988,16 @@ async function uploadFiles() {
                 setFixedLengthStreamingMode(0)
             }
             conn.outputStream.close()
-            if (conn.responseCode in 200..299) {
-                conn.inputStream.bufferedReader().readText().trim()
+            val code = conn.responseCode
+            if (code in 200..299) {
+                ApprovalResult.Approved(conn.inputStream.bufferedReader().readText().trim())
+            } else if (code == 403) {
+                ApprovalResult.Rejected
             } else {
-                null
+                ApprovalResult.NetworkError
             }
         } catch (_: Exception) {
-            null
+            ApprovalResult.NetworkError
         } finally {
             runCatching { conn?.disconnect() }
         }
@@ -1017,6 +1026,7 @@ async function uploadFiles() {
         file: SharedFileItem,
         exactSize: Long,
         transferToken: String,
+        shouldCancel: () -> Boolean = { false },
         onProgress: (Float) -> Unit
     ): Boolean {
         var conn: HttpURLConnection? = null
@@ -1041,6 +1051,7 @@ async function uploadFiles() {
                     var sent = 0L
                     var lastPct = -1
                     while (true) {
+                        if (shouldCancel()) return false
                         val read = input.read(buf)
                         if (read <= 0) break
                         out.write(buf, 0, read)

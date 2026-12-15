@@ -91,6 +91,8 @@ fun LanDropScreen(
     transferStatus: String?,
     transferProgress: Float?,
     transferIsError: Boolean,
+    isTransferActive: Boolean,
+    onCancelTransfer: () -> Unit,
     receiveProgress: TransferProgressState?,
     pendingRequest: PendingTransferRequest?,
     pendingBrowseRequest: PendingBrowseRequest?,
@@ -189,7 +191,8 @@ fun LanDropScreen(
                 ProgressBanner(
                     title = transferStatus,
                     progress = transferProgress,
-                    isError = transferIsError
+                    isError = transferIsError,
+                    onCancel = if (isTransferActive) onCancelTransfer else null
                 )
                 Spacer(modifier = Modifier.height(10.dp))
             }
@@ -198,7 +201,8 @@ fun LanDropScreen(
                 ProgressBanner(
                     title = receiveProgress.label,
                     progress = receiveProgress.progress,
-                    isError = false
+                    isError = false,
+                    onCancel = null
                 )
                 Spacer(modifier = Modifier.height(10.dp))
             }
@@ -962,7 +966,8 @@ private fun ScreenTabContent(
 private fun ProgressBanner(
     title: String,
     progress: Float?,
-    isError: Boolean
+    isError: Boolean,
+    onCancel: (() -> Unit)? = null
 ) {
     val borderColor = if (isError) Color(0xFFFF4757) else AccentBlue
     val textColor = if (isError) Color(0xFFFF4757) else SuccessGreen
@@ -997,6 +1002,11 @@ private fun ProgressBanner(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(start = 10.dp)
                 )
+            }
+            if (onCancel != null) {
+                TextButton(onClick = onCancel) {
+                    Text("Cancelar", color = Color(0xFFFF4757), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
             }
         }
         if (!isError) {

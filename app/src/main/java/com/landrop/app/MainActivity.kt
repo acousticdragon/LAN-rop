@@ -28,7 +28,10 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import com.landrop.app.network.ApprovalResult
 import com.landrop.app.network.DeviceTrustManager
+import kotlinx.coroutines.Job
+import java.util.concurrent.atomic.AtomicBoolean
 import com.landrop.app.network.LanDiscoveryManager
 import com.landrop.app.network.LocalHttpServer
 import com.landrop.app.network.RemoteBrowseListing
@@ -81,6 +84,9 @@ class MainActivity : ComponentActivity() {
                 var transferStatus by remember { mutableStateOf<String?>(null) }
                 var transferProgress by remember { mutableStateOf<Float?>(null) }
                 var transferIsError by remember { mutableStateOf(false) }
+                var isTransferActive by remember { mutableStateOf(false) }
+                var transferJob by remember { mutableStateOf<Job?>(null) }
+                val transferCancelled = remember { AtomicBoolean(false) }
                 var hasAllFilesAccess by remember { mutableStateOf(checkAllFilesAccess()) }
 
                 // Estado del explorador remoto (token en memoria por sesión)
@@ -295,48 +301,110 @@ class MainActivity : ComponentActivity() {
 
                 fun sendFilesToHost(host: String, port: Int, label: String) {
                     if (sharedFiles.isEmpty()) return
-                    lifecycleScope.launch(Dispatchers.IO) {
+                    transferJob?.cancel()
+                    transferCancelled.set(false)
+                    isTransferActive = true
+                    transferJob = lifecycleScope.launch(Dispatchers.IO) {
                         var allOk = true
                         var rejected = false
                         for ((idx, file) in sharedFiles.withIndex()) {
+                            if (transferCancelled.get()) {
+                                allOk = false
+                                break
+                            }
                             withContext(Dispatchers.Main) {
                                 transferIsError = false
                                 transferStatus = "Preparando ${file.name}..."
                                 transferProgress = null
                             }
                             val exactSize = httpServer.resolveExactSize(file)
-                            withContext(Dispatchers.Main) {
-                                transferIsError = false
-                                transferStatus = "Esperando confirmación en $label (${file.name})..."
-                                transferProgress = null
+                            var fileSent = false
+                            var attempt = 0
+                            while (!transferCancelled.get() && !fileSent) {
+                                attempt++
+                                withContext(Dispatchers.Main) {
+                                    transferIsError = false
+                                    transferStatus = if (attempt == 1) {
+                                        "Esperando confirmación en $label (${file.name})..."
+                                    } else {
+                                        "Reconectando con $label (intento $attempt): ${file.name}"
+                                    }
+                                    transferProgress = null
+                                }
+                                when (val approval = httpServer.requestApprovalFromPeer(host, port, file, exactSize)) {
+                                    is ApprovalResult.Rejected -> {
+                                        rejected = true
+                                        allOk = false
+                                        break
+                                    }
+                                    is ApprovalResult.NetworkError -> {
+                                        if (transferCancelled.get()) break
+                                        withContext(Dispatchers.Main) {
+                                            transferIsError = false
+                                            transferStatus = "Sin conexión con $label. Reintentando ${file.name}..."
+                                            transferProgress = null
+                                        }
+                                        delay(2500)
+                                    }
+                                    is ApprovalResult.Approved -> {
+                                        withContext(Dispatchers.Main) {
+                                            transferIsError = false
+                                            transferStatus = "Enviando (${idx + 1}/${sharedFiles.size}): ${file.name}"
+                                            transferProgress = 0f
+                                        }
+                                        val ok = httpServer.sendFileToPeer(
+                                            host = host,
+                                            port = port,
+                                            file = file,
+                                            exactSize = exactSize,
+                                            transferToken = approval.token,
+                                            shouldCancel = { transferCancelled.get() }
+                                        ) { p ->
+                                            lifecycleScope.launch(Dispatchers.Main) {
+                                                transferProgress = p
+                                            }
+                                        }
+                                        if (ok) {
+                                            fileSent = true
+                                        } else if (!transferCancelled.get()) {
+                                            withContext(Dispatchers.Main) {
+                                                transferIsError = false
+                                                transferStatus = "Conexión interrumpida. Reconectando ${file.name}..."
+                                                transferProgress = null
+                                            }
+                                            delay(2500)
+                                        }
+                                    }
+                                }
                             }
-                            val token = httpServer.requestApprovalFromPeer(host, port, file, exactSize)
-                            if (token == null) {
-                                rejected = true
+                            if (rejected || transferCancelled.get() || !fileSent) {
                                 allOk = false
                                 break
                             }
-                            withContext(Dispatchers.Main) {
-                                transferIsError = false
-                                transferStatus = "Enviando (${idx + 1}/${sharedFiles.size}): ${file.name}"
-                                transferProgress = 0f
-                            }
-                            val ok = httpServer.sendFileToPeer(host, port, file, exactSize, token) { p ->
-                                lifecycleScope.launch(Dispatchers.Main) {
-                                    transferProgress = p
-                                }
-                            }
-                            if (!ok) allOk = false
                         }
                         withContext(Dispatchers.Main) {
-                            if (allOk) {
-                                transferIsError = false
-                                transferProgress = 1f
-                                transferStatus = "✓ Enviado (100%) a $label"
-                            } else {
-                                transferIsError = true
-                                transferProgress = null
-                                transferStatus = if (rejected) "Envío rechazado por $label" else "No se pudo completar el envío a $label"
+                            isTransferActive = false
+                            when {
+                                transferCancelled.get() -> {
+                                    transferIsError = true
+                                    transferProgress = null
+                                    transferStatus = "Envío cancelado"
+                                }
+                                allOk -> {
+                                    transferIsError = false
+                                    transferProgress = 1f
+                                    transferStatus = "✓ Enviado (100%) a $label"
+                                }
+                                rejected -> {
+                                    transferIsError = true
+                                    transferProgress = null
+                                    transferStatus = "Envío rechazado por $label"
+                                }
+                                else -> {
+                                    transferIsError = true
+                                    transferProgress = null
+                                    transferStatus = "No se pudo completar el envío a $label"
+                                }
                             }
                         }
                     }
@@ -388,6 +456,15 @@ class MainActivity : ComponentActivity() {
                         transferStatus = transferStatus,
                         transferProgress = transferProgress,
                         transferIsError = transferIsError,
+                        isTransferActive = isTransferActive,
+                        onCancelTransfer = {
+                            transferCancelled.set(true)
+                            transferJob?.cancel()
+                            isTransferActive = false
+                            transferIsError = true
+                            transferProgress = null
+                            transferStatus = "Envío cancelado"
+                        },
                         receiveProgress = receiveProgress,
                         pendingRequest = pendingRequest,
                         pendingBrowseRequest = pendingBrowseRequest,
