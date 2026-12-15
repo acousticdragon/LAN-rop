@@ -1,0 +1,469 @@
+package com.landrop.app.ui
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.landrop.app.network.LanPeer
+import com.landrop.app.network.LocalHttpServer
+import com.landrop.app.network.WifiDirectState
+import com.landrop.app.ui.theme.AccentBlue
+import com.landrop.app.ui.theme.BgDark
+import com.landrop.app.ui.theme.SuccessGreen
+import com.landrop.app.ui.theme.SurfaceDark
+import com.landrop.app.ui.theme.TextMuted
+import com.landrop.app.ui.theme.TextPrimary
+import com.landrop.app.ui.theme.WarningAmber
+import com.landrop.app.util.NetworkUtils
+import com.landrop.app.util.ReceivedFileItem
+import com.landrop.app.util.SharedFileItem
+
+enum class DropTab(val label: String) {
+    SEND("Enviar"),
+    RECEIVE("Recibir / QR")
+}
+
+@Composable
+fun LanDropScreen(
+    activeTab: DropTab,
+    onTabChange: (DropTab) -> Unit,
+    connectionLabel: String,
+    localIp: String?,
+    sharedFiles: List<SharedFileItem>,
+    receivedFiles: List<ReceivedFileItem>,
+    lanPeers: List<LanPeer>,
+    wifiDirectState: WifiDirectState,
+    transferStatus: String?,
+    transferProgress: Float?,
+    onPickFiles: () -> Unit,
+    onSendToLanPeer: (LanPeer) -> Unit,
+    onDiscoverWifiDirect: () -> Unit,
+    onConnectWifiDirect: (android.net.wifi.p2p.WifiP2pDevice) -> Unit,
+    onSendToWifiDirectOwner: (String) -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(BgDark)
+            .safeDrawingPadding()
+            .padding(horizontal = 20.dp, vertical = 16.dp)
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            // Cabecera + Estado de red
+            Text(
+                text = "LANDROP",
+                color = TextPrimary,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 3.sp
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "$connectionLabel · ${localIp ?: "Sin IP local"}",
+                color = if (localIp != null) AccentBlue else WarningAmber,
+                fontSize = 12.sp
+            )
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            // Selector Enviar | Recibir
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .background(SurfaceDark)
+                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(50))
+                    .padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                DropTab.entries.forEach { tab ->
+                    val selected = tab == activeTab
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .background(if (selected) Color.White.copy(alpha = 0.12f) else Color.Transparent)
+                            .clickable { onTabChange(tab) }
+                            .padding(horizontal = 22.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = tab.label,
+                            color = if (selected) TextPrimary else TextMuted,
+                            fontSize = 13.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            if (activeTab == DropTab.SEND) {
+                SendTabContent(
+                    sharedFiles = sharedFiles,
+                    lanPeers = lanPeers,
+                    wifiDirectState = wifiDirectState,
+                    transferStatus = transferStatus,
+                    transferProgress = transferProgress,
+                    onPickFiles = onPickFiles,
+                    onSendToLanPeer = onSendToLanPeer,
+                    onDiscoverWifiDirect = onDiscoverWifiDirect,
+                    onConnectWifiDirect = onConnectWifiDirect,
+                    onSendToWifiDirectOwner = onSendToWifiDirectOwner,
+                    onOpenQrTab = { onTabChange(DropTab.RECEIVE) }
+                )
+            } else {
+                ReceiveTabContent(
+                    localIp = localIp,
+                    receivedFiles = receivedFiles,
+                    sharedCount = sharedFiles.size
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SendTabContent(
+    sharedFiles: List<SharedFileItem>,
+    lanPeers: List<LanPeer>,
+    wifiDirectState: WifiDirectState,
+    transferStatus: String?,
+    transferProgress: Float?,
+    onPickFiles: () -> Unit,
+    onSendToLanPeer: (LanPeer) -> Unit,
+    onDiscoverWifiDirect: () -> Unit,
+    onConnectWifiDirect: (android.net.wifi.p2p.WifiP2pDevice) -> Unit,
+    onSendToWifiDirectOwner: (String) -> Unit,
+    onOpenQrTab: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // 1. Selector de archivos
+        SectionCard(title = "1. Archivos a enviar") {
+            Button(
+                onClick = onPickFiles,
+                colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = BgDark),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = if (sharedFiles.isEmpty()) "Elegir archivos" else "Cambiar archivos (${sharedFiles.size})",
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            if (sharedFiles.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(10.dp))
+                sharedFiles.forEach { file ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 3.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = file.name,
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = NetworkUtils.formatBytes(file.sizeBytes),
+                            color = TextMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        if (transferStatus != null) {
+            SectionCard(title = "Estado de envío") {
+                Text(text = transferStatus, color = SuccessGreen, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                if (transferProgress != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { transferProgress },
+                        color = AccentBlue,
+                        trackColor = BgDark,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+
+        // 2. Dispositivos en la misma red LAN (Wi-Fi o Ethernet)
+        SectionCard(title = "2. En tu Wi-Fi o cable Ethernet (NSD)") {
+            if (lanPeers.isEmpty()) {
+                Text(
+                    text = "Buscando otros Android con LanDrop en la red local...",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            } else {
+                lanPeers.forEach { peer ->
+                    PeerRow(
+                        name = peer.serviceName,
+                        subtitle = "${peer.host}:${peer.port}",
+                        actionLabel = "Enviar",
+                        enabled = sharedFiles.isNotEmpty(),
+                        onClick = { onSendToLanPeer(peer) }
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color.White.copy(alpha = 0.05f))
+                    .clickable { onOpenQrTab() }
+                    .padding(12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "¿Pasar a PC, Mac o iPhone? Mostrar Código QR →",
+                    color = AccentBlue,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+
+        // 3. Modo sin Wi-Fi (Wi-Fi Direct)
+        SectionCard(title = "3. Sin router Wi-Fi (Wi-Fi Direct)") {
+            Text(
+                text = wifiDirectState.statusMessage,
+                color = TextMuted,
+                fontSize = 12.sp
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Button(
+                onClick = onDiscoverWifiDirect,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Color.White.copy(alpha = 0.10f),
+                    contentColor = TextPrimary
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text("Buscar Android cercano (P2P)", fontWeight = FontWeight.SemiBold)
+            }
+
+            if (wifiDirectState.connectedGroupOwnerIp != null && !wifiDirectState.isGroupOwner) {
+                Spacer(modifier = Modifier.height(10.dp))
+                PeerRow(
+                    name = "Dispositivo conectado (P2P)",
+                    subtitle = wifiDirectState.connectedGroupOwnerIp,
+                    actionLabel = "Enviar",
+                    enabled = sharedFiles.isNotEmpty(),
+                    onClick = { onSendToWifiDirectOwner(wifiDirectState.connectedGroupOwnerIp) }
+                )
+            }
+
+            wifiDirectState.peers.forEach { device ->
+                Spacer(modifier = Modifier.height(6.dp))
+                PeerRow(
+                    name = device.deviceName.ifBlank { "Android cercano" },
+                    subtitle = device.deviceAddress,
+                    actionLabel = "Conectar",
+                    enabled = true,
+                    onClick = { onConnectWifiDirect(device) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReceiveTabContent(
+    localIp: String?,
+    receivedFiles: List<ReceivedFileItem>,
+    sharedCount: Int
+) {
+    val url = localIp?.let { "http://$it:${LocalHttpServer.PORT}" }
+    val qrBitmap = remember(url) { url?.let { NetworkUtils.generateQrBitmap(it, 480) } }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState()),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        SectionCard(title = "Portal Web Local (PC / Mac / iPhone)") {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                if (qrBitmap != null && url != null) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Color.White)
+                            .padding(12.dp)
+                    ) {
+                        Image(
+                            bitmap = qrBitmap,
+                            contentDescription = "Código QR",
+                            modifier = Modifier.size(190.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Text(
+                        text = url,
+                        color = AccentBlue,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = if (sharedCount > 0)
+                            "Escanea el QR o abre esa dirección en el navegador para descargar ($sharedCount archivo/s) o enviar archivos al teléfono."
+                        else
+                            "Abre esa dirección en cualquier navegador para enviar archivos a tu teléfono (o selecciona archivos en 'Enviar' para compartirlos).",
+                        color = TextMuted,
+                        fontSize = 12.sp,
+                        textAlign = TextAlign.Center
+                    )
+                } else {
+                    Text(
+                        text = "Conéctate a un Wi-Fi, cable Ethernet o activa el Hotspot del teléfono para generar el enlace local.",
+                        color = WarningAmber,
+                        fontSize = 13.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+        }
+
+        SectionCard(title = "Recibidos (Carpeta Descargas/LanDrop)") {
+            if (receivedFiles.isEmpty()) {
+                Text(
+                    text = "Todavía no recibiste archivos en esta sesión.",
+                    color = TextMuted,
+                    fontSize = 13.sp
+                )
+            } else {
+                receivedFiles.forEach { file ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = file.name,
+                            color = SuccessGreen,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = NetworkUtils.formatBytes(file.sizeBytes),
+                            color = TextMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(start = 8.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionCard(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(SurfaceDark)
+            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(16.dp))
+            .padding(16.dp)
+    ) {
+        Text(
+            text = title.uppercase(),
+            color = TextMuted,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 1.2.sp
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        content()
+    }
+}
+
+@Composable
+private fun PeerRow(
+    name: String,
+    subtitle: String,
+    actionLabel: String,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color.White.copy(alpha = 0.04f))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = name, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+            Text(text = subtitle, color = TextMuted, fontSize = 11.sp)
+        }
+        Button(
+            onClick = onClick,
+            enabled = enabled,
+            colors = ButtonDefaults.buttonColors(containerColor = AccentBlue, contentColor = BgDark),
+            shape = RoundedCornerShape(50)
+        ) {
+            Text(text = actionLabel, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+        }
+    }
+}
