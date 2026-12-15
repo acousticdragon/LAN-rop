@@ -8,6 +8,8 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.PowerManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -36,6 +38,7 @@ import com.landrop.app.network.LanDiscoveryManager
 import com.landrop.app.network.LocalHttpServer
 import com.landrop.app.network.RemoteBrowseListing
 import com.landrop.app.network.SaveFolderOption
+import com.landrop.app.network.SendResult
 import com.landrop.app.network.WifiDirectManager
 import com.landrop.app.screen.ScreenCaptureService
 import com.landrop.app.ui.DropTab
@@ -308,8 +311,15 @@ class MainActivity : ComponentActivity() {
                     transferCancelled.set(false)
                     isTransferActive = true
                     transferJob = lifecycleScope.launch(Dispatchers.IO) {
+                        val wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager)
+                            ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "LanDrop:TransferWifiLock")
+                        val wakeLock = (applicationContext.getSystemService(Context.POWER_SERVICE) as? PowerManager)
+                            ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "LanDrop:TransferWakeLock")
+                        runCatching { wifiLock?.acquire() }
+                        runCatching { wakeLock?.acquire(30 * 60 * 1000L) }
                         var allOk = true
                         var rejected = false
+                        try {
                         for ((idx, file) in sharedFiles.withIndex()) {
                             if (transferCancelled.get()) {
                                 allOk = false
@@ -355,7 +365,7 @@ class MainActivity : ComponentActivity() {
                                             transferStatus = "Enviando (${idx + 1}/${sharedFiles.size}): ${file.name}"
                                             transferProgress = 0f
                                         }
-                                        val ok = httpServer.sendFileToPeer(
+                                        when (val sendRes = httpServer.sendFileToPeer(
                                             host = host,
                                             port = port,
                                             file = file,
@@ -366,16 +376,29 @@ class MainActivity : ComponentActivity() {
                                             lifecycleScope.launch(Dispatchers.Main) {
                                                 transferProgress = p
                                             }
-                                        }
-                                        if (ok) {
-                                            fileSent = true
-                                        } else if (!transferCancelled.get()) {
-                                            withContext(Dispatchers.Main) {
-                                                transferIsError = false
-                                                transferStatus = "Conexión interrumpida. Reconectando ${file.name}..."
-                                                transferProgress = null
+                                        }) {
+                                            is SendResult.Success -> {
+                                                fileSent = true
                                             }
-                                            delay(2500)
+                                            is SendResult.Rejected -> {
+                                                rejected = true
+                                                allOk = false
+                                                break
+                                            }
+                                            is SendResult.Cancelled -> {
+                                                allOk = false
+                                                break
+                                            }
+                                            is SendResult.Error -> {
+                                                if (!transferCancelled.get()) {
+                                                    withContext(Dispatchers.Main) {
+                                                        transferIsError = false
+                                                        transferStatus = "Reconectando ${file.name} (${sendRes.reason})..."
+                                                        transferProgress = null
+                                                    }
+                                                    delay(2500)
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -384,6 +407,10 @@ class MainActivity : ComponentActivity() {
                                 allOk = false
                                 break
                             }
+                        }
+                        } finally {
+                            runCatching { if (wifiLock?.isHeld == true) wifiLock.release() }
+                            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
                         }
                         withContext(Dispatchers.Main) {
                             isTransferActive = false

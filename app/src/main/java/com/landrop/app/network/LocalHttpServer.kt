@@ -36,6 +36,7 @@ import java.io.FileOutputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URL
@@ -54,6 +55,13 @@ sealed class ApprovalResult {
     data class Approved(val token: String) : ApprovalResult()
     object Rejected : ApprovalResult()
     object NetworkError : ApprovalResult()
+}
+
+sealed class SendResult {
+    object Success : SendResult()
+    object Rejected : SendResult()
+    object Cancelled : SendResult()
+    data class Error(val reason: String) : SendResult()
 }
 
 class LocalHttpServer(
@@ -764,11 +772,16 @@ async function uploadFiles() {
                         resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, fallbackValues)
                     }.getOrNull()
                     ?: return -1L
-                resolver.openOutputStream(uri)?.use { rawOut ->
+                val streamOk = resolver.openOutputStream(uri)?.use { rawOut ->
                     BufferedOutputStream(rawOut, CHUNK_SIZE).use { out ->
                         total = copyExact(input, out, buf, contentLength, onProgress)
                         out.flush()
                     }
+                    true
+                } ?: false
+                if (!streamOk || total < 0L) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    return -1L
                 }
             } else {
                 val dirType = when (folder) {
@@ -779,8 +792,13 @@ async function uploadFiles() {
                 @Suppress("DEPRECATION")
                 val dir = File(Environment.getExternalStoragePublicDirectory(dirType), folder.subPath)
                 dir.mkdirs()
-                FileOutputStream(File(dir, fileName)).use { out ->
+                val outFile = File(dir, fileName)
+                FileOutputStream(outFile).use { out ->
                     total = copyExact(input, out, buf, contentLength, onProgress)
+                }
+                if (total < 0L) {
+                    runCatching { outFile.delete() }
+                    return -1L
                 }
             }
             total
@@ -1028,54 +1046,70 @@ async function uploadFiles() {
         transferToken: String,
         shouldCancel: () -> Boolean = { false },
         onProgress: (Float) -> Unit
-    ): Boolean {
-        var conn: HttpURLConnection? = null
+    ): SendResult {
+        val socket = Socket()
         return try {
-            val url = URL("http://$host:$port/api/send")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                doOutput = true
-                useCaches = false
-                connectTimeout = 10000
-                readTimeout = 300000
-                setRequestProperty("Connection", "close")
-                setRequestProperty("Content-Type", "application/octet-stream")
-                setRequestProperty("X-File-Name", URLEncoder.encode(file.name, "UTF-8"))
-                setRequestProperty("X-Transfer-Token", transferToken)
-                setFixedLengthStreamingMode(exactSize)
-            }
+            socket.connect(InetSocketAddress(host, port), 10000)
+            socket.soTimeout = 300000
+            socket.tcpNoDelay = true
+            runCatching { socket.sendBufferSize = 256 * 1024 }
 
-            context.contentResolver.openInputStream(file.uri)?.use { input ->
-                BufferedOutputStream(conn.outputStream, CHUNK_SIZE).use { out ->
-                    val buf = ByteArray(CHUNK_SIZE)
-                    var sent = 0L
-                    var lastPct = -1
-                    while (true) {
-                        if (shouldCancel()) return false
-                        val read = input.read(buf)
-                        if (read <= 0) break
-                        out.write(buf, 0, read)
-                        sent += read
-                        if (exactSize > 0L) {
-                            val p = (sent.toFloat() / exactSize).coerceIn(0f, 1f)
-                            val pctInt = (p * 100).toInt()
-                            if (pctInt != lastPct) {
-                                lastPct = pctInt
-                                onProgress(p)
-                            }
+            val inputStream = context.contentResolver.openInputStream(file.uri)
+                ?: return SendResult.Error("No se pudo abrir el archivo")
+
+            val encodedName = URLEncoder.encode(file.name, "UTF-8")
+            val headers = buildString {
+                append("POST /api/send HTTP/1.1\r\n")
+                append("Host: $host:$port\r\n")
+                append("Content-Type: application/octet-stream\r\n")
+                append("Content-Length: $exactSize\r\n")
+                append("X-File-Name: $encodedName\r\n")
+                append("X-Transfer-Token: $transferToken\r\n")
+                append("Connection: close\r\n\r\n")
+            }.toByteArray(StandardCharsets.US_ASCII)
+
+            val rawOut = BufferedOutputStream(socket.getOutputStream(), CHUNK_SIZE)
+            rawOut.write(headers)
+
+            var sent = 0L
+            inputStream.use { input ->
+                val buf = ByteArray(CHUNK_SIZE)
+                var lastPct = -1
+                while (true) {
+                    if (shouldCancel()) return SendResult.Cancelled
+                    val read = input.read(buf)
+                    if (read <= 0) break
+                    rawOut.write(buf, 0, read)
+                    sent += read
+                    if (exactSize > 0L) {
+                        val p = (sent.toFloat() / exactSize).coerceIn(0f, 1f)
+                        val pctInt = (p * 100).toInt()
+                        if (pctInt != lastPct) {
+                            lastPct = pctInt
+                            onProgress(p)
                         }
                     }
-                    out.flush()
                 }
             }
+            rawOut.flush()
 
-            val code = conn.responseCode
-            runCatching { conn.inputStream?.use { it.readBytes() } }
-            code in 200..299
-        } catch (_: Exception) {
-            false
+            if (exactSize >= 0L && sent != exactSize) {
+                return SendResult.Error("Lectura incompleta ($sent/$exactSize)")
+            }
+
+            val statusLine = readLineAscii(socket.getInputStream())
+                ?: return SendResult.Error("Sin respuesta del receptor")
+            val code = statusLine.split(" ").getOrNull(1)?.toIntOrNull() ?: 0
+            when {
+                code in 200..299 -> SendResult.Success
+                code == 403 -> SendResult.Rejected
+                else -> SendResult.Error("HTTP $code")
+            }
+        } catch (e: Exception) {
+            if (shouldCancel()) SendResult.Cancelled
+            else SendResult.Error(e.javaClass.simpleName + (e.message?.let { ": $it" } ?: ""))
         } finally {
-            runCatching { conn?.disconnect() }
+            runCatching { socket.close() }
         }
     }
 

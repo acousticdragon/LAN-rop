@@ -178,6 +178,14 @@ class LanDropHttpHandler(http.server.BaseHTTPRequestHandler):
     on_received_callback = None
     on_progress_callback = None
 
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+        except Exception:
+            pass
+
     def log_message(self, format, *args):
         pass
 
@@ -595,43 +603,64 @@ async function uploadFiles() {{
             self._send_text(403, "Transferencia no autorizada")
             return
 
+        target_dir = Path(target_dir)
         target_dir.mkdir(parents=True, exist_ok=True)
         raw_name = self.headers.get("X-File-Name") or f"archivo_{int(time.time())}"
         decoded_name = urllib.parse.unquote_plus(raw_name)
         safe_name = "".join("_" if c in '\\/:*?"<>|' else c for c in decoded_name)
-        dest = target_dir / safe_name
-        if dest.exists():
-            dest = target_dir / f"{dest.stem}_{int(time.time())}{dest.suffix}"
+        part_dest = target_dir / f".{safe_name}.{uuid.uuid4().hex[:6]}.part"
 
         length = int(self.headers.get("Content-Length", "-1"))
         total = 0
         last_pct = -1
-        with open(dest, "wb") as out:
-            if length >= 0:
-                remaining = length
-                while remaining > 0:
-                    chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    total += len(chunk)
-                    remaining -= len(chunk)
-                    if self.on_progress_callback and length > 0:
-                        pct = int((total / length) * 100)
-                        if pct != last_pct:
-                            last_pct = pct
-                            self.on_progress_callback(f"Recibiendo: {safe_name}", pct)
-            else:
-                while True:
-                    chunk = self.rfile.read(CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    out.write(chunk)
-                    total += len(chunk)
+        completed = False
+        try:
+            with open(part_dest, "wb") as out:
+                if length >= 0:
+                    remaining = length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(CHUNK_SIZE, remaining))
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        total += len(chunk)
+                        remaining -= len(chunk)
+                        if self.on_progress_callback and length > 0:
+                            pct = int((total / length) * 100)
+                            if pct != last_pct:
+                                last_pct = pct
+                                self.on_progress_callback(f"Recibiendo: {safe_name}", pct)
+                    completed = (total == length)
+                else:
+                    while True:
+                        chunk = self.rfile.read(CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        total += len(chunk)
+                    completed = True
+        except Exception:
+            completed = False
 
-        self.registry.add_received(safe_name, total, dest)
+        if not completed:
+            try:
+                part_dest.unlink(missing_ok=True)
+            except Exception:
+                pass
+            try:
+                self._send_text(400, "Transferencia incompleta")
+            except Exception:
+                pass
+            return
+
+        dest = target_dir / safe_name
+        if dest.exists():
+            dest = target_dir / f"{dest.stem}_{int(time.time())}{dest.suffix}"
+        part_dest.replace(dest)
+
+        self.registry.add_received(dest.name, total, dest)
         if self.on_received_callback:
-            self.on_received_callback(safe_name, total)
+            self.on_received_callback(dest.name, total)
         self._send_text(200, "OK")
 
     def _send_text(self, code, text):
