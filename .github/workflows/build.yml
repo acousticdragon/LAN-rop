@@ -1,4 +1,4 @@
-name: Compilar LanDrop (Android APK + Windows EXE)
+name: Compilar LanDrop (3 APKs + Windows EXE)
 
 on:
   push:
@@ -7,7 +7,7 @@ on:
 
 jobs:
   build-android:
-    name: Compilar Android APK
+    name: Compilar 3 APKs (Celular, Android TV y Windows)
     runs-on: ubuntu-latest
 
     steps:
@@ -30,14 +30,19 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Compilar APK Debug
-        run: gradle assembleDebug --no-daemon --console=plain
+      - name: Compilar los 3 APKs Debug (mobile, tv y windows)
+        run: |
+          gradle assembleMobileDebug assembleTvDebug assembleWindowsDebug --no-daemon --console=plain
+          mkdir -p artifacts_apks
+          cp app/build/outputs/apk/mobile/debug/app-mobile-debug.apk artifacts_apks/LanDrop-Celular.apk
+          cp app/build/outputs/apk/tv/debug/app-tv-debug.apk artifacts_apks/LanDrop-AndroidTV.apk
+          cp app/build/outputs/apk/windows/debug/app-windows-debug.apk artifacts_apks/LanDrop-Windows.apk
 
-      - name: Subir APK generado
+      - name: Subir las 3 APKs generadas
         uses: actions/upload-artifact@v4
         with:
-          name: LanDrop-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: LanDrop-3-APKs
+          path: artifacts_apks/*.apk
 
   build-windows:
     name: Compilar Windows EXE

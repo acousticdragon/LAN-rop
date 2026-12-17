@@ -16,6 +16,24 @@ android {
         versionName = "1.1"
     }
 
+    flavorDimensions += "device"
+    productFlavors {
+        create("mobile") {
+            dimension = "device"
+            resValue("string", "app_name", "LanDrop")
+        }
+        create("tv") {
+            dimension = "device"
+            applicationIdSuffix = ".tv"
+            resValue("string", "app_name", "LanDrop TV")
+        }
+        create("windows") {
+            dimension = "device"
+            applicationIdSuffix = ".win"
+            resValue("string", "app_name", "LanDrop PC")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true

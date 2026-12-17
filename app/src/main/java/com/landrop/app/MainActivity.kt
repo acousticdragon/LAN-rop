@@ -74,7 +74,8 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
 
         val uiModeManager = getSystemService(Context.UI_MODE_SERVICE) as UiModeManager
-        val isTvDevice = uiModeManager.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        val isTvDevice = uiModeManager.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION ||
+            packageName.endsWith(".tv")
 
         setContent {
             LanDropTheme {
@@ -445,6 +446,7 @@ class MainActivity : ComponentActivity() {
                     ScreenViewerScreen(
                         targetHost = target.first,
                         targetPort = target.second,
+                        isTvDevice = isTvDevice,
                         onClose = { viewingScreenTarget = null }
                     )
                 } else if (showQrScanner) {

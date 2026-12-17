@@ -132,16 +132,19 @@ fun LanDropScreen(
             .fillMaxSize()
             .background(BgDark)
             .safeDrawingPadding()
-            .padding(horizontal = 20.dp, vertical = 16.dp)
+            .padding(
+                horizontal = if (isTvDevice) 44.dp else 20.dp,
+                vertical = if (isTvDevice) 28.dp else 16.dp
+            )
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
-                text = if (isTvDevice) "LANDROP TV" else "LANDROP",
+                text = if (isTvDevice) "LANDROP TV · 4K" else "LANDROP",
                 color = TextPrimary,
-                fontSize = 18.sp,
+                fontSize = if (isTvDevice) 24.sp else 18.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 3.sp
             )
