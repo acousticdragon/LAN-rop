@@ -12,8 +12,8 @@ android {
         applicationId = "com.landrop.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.1"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
+        versionName = (project.findProperty("versionName") as String?) ?: "1.1"
     }
 
     flavorDimensions += "device"

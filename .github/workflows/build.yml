@@ -30,9 +30,36 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
+      - name: Firma fija y versión creciente (permite actualizar sin desinstalar)
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -e
+          if [ -n "$SIGNING_KEYSTORE_B64" ]; then
+            echo "$SIGNING_KEYSTORE_B64" | tr -d '\r\n' | base64 -d > /tmp/fixed.p12
+            STORE_PW="$(printf '%s' "$SIGNING_STORE_PASSWORD" | tr -d '\r\n')"
+            KEY_PW="$(printf '%s' "${SIGNING_KEY_PASSWORD:-$STORE_PW}" | tr -d '\r\n')"
+            SRC_ALIAS="$(keytool -list -keystore /tmp/fixed.p12 -storepass "$STORE_PW" 2>/dev/null | awk -F',' '/PrivateKeyEntry/ {print $1; exit}' | xargs || true)"
+            if [ -z "$SRC_ALIAS" ]; then SRC_ALIAS="$(printf '%s' "$SIGNING_KEY_ALIAS" | tr -d '\r\n')"; fi
+            mkdir -p ~/.android
+            rm -f ~/.android/debug.keystore
+            keytool -importkeystore -noprompt \
+              -srckeystore /tmp/fixed.p12 -srcstoretype PKCS12 -srcstorepass "$STORE_PW" \
+              -srcalias "$SRC_ALIAS" -srckeypass "$KEY_PW" \
+              -destkeystore ~/.android/debug.keystore -deststoretype JKS -deststorepass android \
+              -destalias androiddebugkey -destkeypass android
+            rm -f /tmp/fixed.p12
+            echo "Firma fija instalada en ~/.android/debug.keystore."
+          else
+            echo "::warning::Falta SIGNING_KEYSTORE_B64; se usa clave debug efímera."
+          fi
+
       - name: Compilar los 3 APKs Debug (mobile, tv y windows)
         run: |
-          gradle assembleMobileDebug assembleTvDebug assembleWindowsDebug --no-daemon --console=plain
+          gradle assembleMobileDebug assembleTvDebug assembleWindowsDebug --no-daemon --console=plain -PversionCode="$((100 + ${{ github.run_number }}))" -PversionName="1.1.$((100 + ${{ github.run_number }}))"
           mkdir -p artifacts_apks
           cp app/build/outputs/apk/mobile/debug/app-mobile-debug.apk artifacts_apks/LanDrop-Celular.apk
           cp app/build/outputs/apk/tv/debug/app-tv-debug.apk artifacts_apks/LanDrop-AndroidTV.apk
